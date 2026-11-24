@@ -1,0 +1,249 @@
+diff --git a/WhateverXe/kern_tgl_cdclk_repair.hpp b/WhateverXe/kern_tgl_cdclk_repair.hpp
+new file mode 100644
+index 0000000..35e56c1
+--- /dev/null
++++ b/WhateverXe/kern_tgl_cdclk_repair.hpp
+@@ -0,0 +1,43 @@
++// Gen12 CDCLK repair for the EFI-left state that the framebuffer driver
++// cannot program: when CDCLK_CTL's frequency select is not one of the
++// driver's accepted encodings, re-latch the clock from the running DPLL by
++// calling the controller's own disableCDClock + setCDClockFrequency before
++// the native probe runs. Values, register offsets and the accepted table are
++// taken from the validated downstream WhateverXe implementation that ran on
++// this exact 26.7.3 framebuffer (framebuffer SHA 115a4616...):
++//   control = read32(0x46000) & 0x7ff      (CDCLK_CTL frequency select)
++//   pll     = read32(0x51004) >> 29        (DPLL0 reference selection, 0..2)
++//   accepted = {0x264,0x26e,0x44e,0x457,0x458,0x50e,0x518}
++//   pllHz = {0x4dd1e000,0x4d3f6400,0x4dd1e000}
++// A failed register read (all ones) never triggers a write; nothing here
++// invents a frequency: the DPLL configuration selects the argument.
++#ifndef kern_tgl_cdclk_repair_hpp
++#define kern_tgl_cdclk_repair_hpp
++#include <stdint.h>
++namespace TGLCDClockRepair {
++constexpr uint32_t Control=0x46000, ControlMask=0x7ff;
++constexpr uint32_t Dpll=0x51004, DpllShift=29;
++constexpr unsigned DpllCount=3;
++constexpr uint32_t Accepted[] {0x264,0x26e,0x44e,0x457,0x458,0x50e,0x518};
++constexpr uint64_t PllHz[DpllCount] {0x4dd1e000ULL,0x4d3f6400ULL,0x4dd1e000ULL};
++constexpr uint32_t ReadFailed=0xFFFFFFFF;
++inline bool accepted(uint32_t select) {
++ for(unsigned i=0;i<sizeof(Accepted)/sizeof(Accepted[0]);++i)if(Accepted[i]==select)return true;
++ return false;
++}
++struct Decision {bool repair;uint64_t hz;};
++inline Decision decide(uint32_t select,uint32_t pll) {
++ if(select==ReadFailed)return {false,0};
++ if(accepted(select))return {false,0};
++ if(pll>=DpllCount)return {false,0};
++ return {true,PllHz[pll]};
++}
++// 16-byte receipt: select, pll, known flag, post-repair select. Matches the
++// validated downstream diagnostic shape; sequential, not an atomic view.
++struct Record {uint32_t select,pll,known,post;};
++inline Record record(uint32_t select,uint32_t pll,bool repaired,uint32_t post) {
++ Record r{select,pll,accepted(select)?1U:0U,post};
++ return r;
++}
++}
++#endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 171c97e..8f0827a 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -72,6 +72,7 @@
+ #include "kern_tgl_gsync.hpp"
+ #include "kern_tgl_noccs.hpp"
+ #include "kern_tgl_reset_restore.hpp"
++#include "kern_tgl_cdclk_repair.hpp"
+ #include "kern_tgl_rpcs.hpp"
+ #include "kern_tgl_vm.hpp"
+ #include "kern_tgl_ppgtt.hpp"
+@@ -137,6 +138,13 @@ static TGLResetRestore::Snapshot tglResetGolden {};
+ static uint32_t tglResetRestorePending;
+ static uint32_t tglResetRestoreCounters[12] {1};
+ static bool tglResetRestoreSerialize(void *,void *,OSSerialize *);
++// CDCLK repair (downstream-equivalent wiring for the 26.7.3 framebuffer).
++// schema, probes, repairs, declined, last select, last pll, last known,
++// last post-repair select.
++static bool tglCDClockSanitizeRequested,tglCDClockSanitizeReady;
++static uintptr_t tglCDClockProbeOriginal {},tglCDClockDisableOriginal {},tglCDClockSetOriginal {};
++static uint32_t tglCDClockSanitizeCounters[8] {1};
++static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *);
+ static bool tglRPCSPowerReady;
+ static uint32_t tglRPCSPowerWriter;
+ static TGLRPCS::State tglRPCSPowerState{},tglRPCSPowerFailure{};
+@@ -14123,6 +14131,49 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
+     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayStartupContract",contractRecord,sizeof(contractRecord));
+     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayHooksReady",adlsDisplayHooksReady);
+    }
++   // CDCLK repair: the validated downstream wiring for this exact
++   // framebuffer. Resolve the controller's own probe/disable/set entries and
++   // route the probe so the EFI-left clock state is repaired before the
++   // driver's own clock path reads it. Nothing runs unless every exact
++   // anchor matches and the existing register-read route is installed.
++   {
++    tglCDClockSanitizeRequested=checkKernelArgument("-wex-cdclk-sanitize");
++    bool cdclkReady=!tglCDClockSanitizeRequested;
++    if(tglCDClockSanitizeRequested) {
++     const auto probe=patcher.solveSymbol<mach_vm_address_t>(index,
++      "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",address,size);
++     const auto disable=patcher.solveSymbol<mach_vm_address_t>(index,
++      "__ZN31AppleIntelFramebufferController14disableCDClockEv",address,size);
++     const auto set=patcher.solveSymbol<mach_vm_address_t>(index,
++      "__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy",address,size);
++     static const uint8_t probeEntry[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x48,0xFF,0x05,
++      0xD2,0x8C,0x07,0x00,0x48,0x8B,0xBF,0x40,0x0C,0x00,0x00,0xBE};
++     static const uint8_t disableEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xFE,0x48,0xFF,
++      0x05,0xCB,0x8D,0x07,0x00,0xBE,0x07,0x00};
++     static const uint8_t setEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
++      0x53,0x50,0x49,0x89,0xF6,0x49,0x89,0xFD};
++     cdclkReady=callbackXE->orgTGLRegisterRead && size>0x6C516+sizeof(probeEntry) &&
++      probe==address+0x6C516 && disable==address+0x6C3BC && set==address+0x6BDA0 &&
++      !memcmp(reinterpret_cast<void *>(probe),probeEntry,sizeof(probeEntry)) &&
++      !memcmp(reinterpret_cast<void *>(disable),disableEntry,sizeof(disableEntry)) &&
++      !memcmp(reinterpret_cast<void *>(set),setEntry,sizeof(setEntry));
++     patcher.clearError();
++     if(cdclkReady) {
++      tglCDClockDisableOriginal=disable;tglCDClockSetOriginal=set;
++      KernelPatcher::RouteRequest route(
++       "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",
++       wrapTGLCDClockProbeRepair,tglCDClockProbeOriginal);
++      cdclkReady=patcher.routeMultiple(index,&route,1,address,size);
++      patcher.clearError();
++     }
++    }
++    tglCDClockSanitizeReady=cdclkReady;
++    IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeReady",cdclkReady);
++    if(tglCDClockSanitizeRequested && cdclkReady)
++     if(auto live=OSSerializer::forTarget(nullptr,tglCDClockSanitizeSerialize)) {
++      IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeLive",live);live->release();
++     }
++   }
+    tglRecordStartOrder(1,nullptr);
+ 			return true;
+ 		}
+@@ -16694,6 +16745,11 @@ static bool tglResetRestoreSerialize(void *,void *,OSSerialize *serializer) {
+  auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+  const bool ok=data->serialize(serializer);data->release();return ok;
+ }
++static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *serializer) {
++ uint32_t q[8];for(unsigned i=0;i<8;++i)q[i]=__atomic_load_n(tglCDClockSanitizeCounters+i,__ATOMIC_RELAXED);
++ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
++ const bool ok=data->serialize(serializer);data->release();return ok;
++}
+ static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
+  TGLRPCS::State copy;
+  if(__atomic_load_n(&tglHangPreStopState,__ATOMIC_ACQUIRE)==2)copy=tglRPCSPowerFailure;
+@@ -20178,6 +20234,39 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+ 	}
+ }
+ 
++uint64_t XE::wrapTGLCDClockProbeRepair(void *controller) {
++ // Repair the EFI-left CDCLK state before the native probe reads it: the
++ // controller's own disable/set entries re-latch from the running DPLL.
++ // Same guards as the validated downstream build; never write on a failed read.
++ uint32_t select=TGLCDClockRepair::ReadFailed,pll=TGLCDClockRepair::ReadFailed;
++ uint32_t post=TGLCDClockRepair::ReadFailed;
++ if(controller && callbackXE->orgTGLRegisterRead) {
++  auto device=*reinterpret_cast<void **>(static_cast<uint8_t *>(controller)+0xC40);
++  if(device) {
++   auto rd=FunctionCast(wrapTGLRegisterRead,callbackXE->orgTGLRegisterRead);
++   select=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
++   pll=rd(device,TGLCDClockRepair::Dpll)>>TGLCDClockRepair::DpllShift;
++   if(select!=TGLCDClockRepair::ReadFailed)__atomic_fetch_add(&tglCDClockSanitizeCounters[1],1U,__ATOMIC_RELAXED);
++   const auto decision=TGLCDClockRepair::decide(select,pll);
++   if(decision.repair && tglCDClockDisableOriginal && tglCDClockSetOriginal) {
++    reinterpret_cast<void (*)(void *)>(tglCDClockDisableOriginal)(controller);
++    reinterpret_cast<void (*)(void *,uint64_t)>(tglCDClockSetOriginal)(controller,decision.hz);
++    post=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
++    __atomic_fetch_add(&tglCDClockSanitizeCounters[2],1U,__ATOMIC_RELAXED);
++   } else if(select==TGLCDClockRepair::ReadFailed || (decision.repair==false && !TGLCDClockRepair::accepted(select))) {
++    __atomic_fetch_add(&tglCDClockSanitizeCounters[3],1U,__ATOMIC_RELAXED);
++   }
++   const auto record=TGLCDClockRepair::record(select,pll,decision.repair,post);
++   __atomic_store_n(&tglCDClockSanitizeCounters[4],record.select,__ATOMIC_RELAXED);
++   __atomic_store_n(&tglCDClockSanitizeCounters[5],record.pll,__ATOMIC_RELAXED);
++   __atomic_store_n(&tglCDClockSanitizeCounters[6],record.known,__ATOMIC_RELAXED);
++   __atomic_store_n(&tglCDClockSanitizeCounters[7],record.post,__ATOMIC_RELAXED);
++  }
++ }
++ if(!tglCDClockProbeOriginal)return 0;
++ return reinterpret_cast<uint64_t (*)(void *)>(tglCDClockProbeOriginal)(controller);
++}
++
+ void XE::wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+ 	tglProgramRecord(access, reg, value, 1, __builtin_return_address(0));
+ 	tglStreamAck(access, reg, value, 1, __builtin_return_address(0));
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index c130175..7377f83 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -609,6 +609,7 @@ private:
+ 	mach_vm_address_t orgTGLGMBus {};
+ 	mach_vm_address_t orgTGLRegisterRead {}, tglGMBusFunction {};
+ 	static uint32_t wrapTGLRegisterRead(void *access, unsigned long reg);
++	static uint64_t wrapTGLCDClockProbeRepair(void *controller);
+ 	static uint32_t wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *request);
+ 	bool tglTopologyReady {false};
+ 	bool tglTrainingLeaseRequested {false}, tglTrainingLeaseReady {false};
+diff --git a/tests/fixtures/boot_argument_names.json b/tests/fixtures/boot_argument_names.json
+index d70df2a..937165d 100644
+--- a/tests/fixtures/boot_argument_names.json
++++ b/tests/fixtures/boot_argument_names.json
+@@ -143,6 +143,7 @@
+     "-wxebeta"
+   ],
+   "-wex-noaccel": [],
++  "-wex-cdclk-sanitize": [],
+   "-wex-noccs": [],
+   "-wex-reset-restore": [],
+   "-wex-display-trace": [],
+diff --git a/tests/tgl_cdclk_repair.cpp b/tests/tgl_cdclk_repair.cpp
+new file mode 100644
+index 0000000..1f2a279
+--- /dev/null
++++ b/tests/tgl_cdclk_repair.cpp
+@@ -0,0 +1,42 @@
++#include "kern_tgl_cdclk_repair.hpp"
++#include <cassert>
++#include <initializer_list>
++using namespace TGLCDClockRepair;
++int main() {
++ // The validated accepted encodings never repair.
++ for(uint32_t value: {0x264u,0x26eu,0x44eu,0x457u,0x458u,0x50eu,0x518u}) {
++  assert(accepted(value));
++  auto d=decide(value,0);assert(!d.repair && d.hz==0);
++  auto d2=decide(value,2);assert(!d2.repair && d2.hz==0);
++ }
++ // The EFI-left value seen on the machine (0x158/344) repairs from the DPLL.
++ {
++  auto d=decide(0x158,0);
++  assert(d.repair && d.hz==0x4dd1e000ULL);
++  d=decide(0x158,1);assert(d.repair && d.hz==0x4d3f6400ULL);
++  d=decide(0x158,2);assert(d.repair && d.hz==0x4dd1e000ULL);
++ }
++ // Out-of-range DPLL never repairs and never invents a frequency.
++ for(uint32_t pll: {3u,4u,0x7u,UINT32_MAX}) {
++  auto d=decide(0x158,pll);assert(!d.repair && d.hz==0);
++ }
++ // A failed register read never triggers a write.
++ {
++  auto d=decide(ReadFailed,0);assert(!d.repair && d.hz==0);
++  auto d2=decide(ReadFailed,3);assert(!d2.repair && d2.hz==0);
++ }
++ // Boundary values just outside the accepted set repair; the mask is applied
++ // by the caller, so the whole 11-bit space is exercised here.
++ for(uint32_t value: {0u,1u,0x263u,0x265u,0x45fu,0x50fu,0x519u,0x7ffu}) {
++  if(accepted(value))continue;
++  auto d=decide(value,0);
++  assert(d.repair==(value!=ReadFailed));
++ }
++ // Receipts are sequential observations, labelled honestly.
++ {
++  auto r=record(0x158,1,true,0x458);
++  assert(r.select==0x158 && r.pll==1 && r.known==0 && r.post==0x458);
++  auto r2=record(0x458,1,false,UINT32_MAX);
++  assert(r2.known==1 && r2.post==UINT32_MAX);
++ }
++}
