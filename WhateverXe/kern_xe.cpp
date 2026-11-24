@@ -70,6 +70,7 @@
 #include "kern_tgl_csb.hpp"
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
+#include "kern_tgl_noccs.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -11826,6 +11827,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
   if (ready) ready=patcher.routeMultiple(index,&route,1,address,size);
   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
   patcher.clearError();return ready;
+ }
+ // Gen12 LP PRM Vol14 "SVSM: Dual Context - Invalidate hang": keep RCS and
+ // CCS from running in parallel. Opt-in -wex-noccs renames the personality
+ // key so populateAccelConfig reads its own default 0; the donor then logs
+ // "Multi-Context (Compute Command Streamer) Disabled!" and compute runs on
+ // the RCS, as on Linux i915. Upstream #163 validated this rename on the
+ // same 26.7.3 donor, where the key occurs exactly once in __cstring.
+ const bool noccsRequested=checkKernelArgument("-wex-noccs");
+ bool noccsOK=!noccsRequested;
+ if(noccsRequested) {
+  const auto noccsAt=TGLNoCCS::site(reinterpret_cast<void *>(address),size);
+  auto noccsSite=reinterpret_cast<uint8_t *>(address+noccsAt);
+  if(noccsAt<size) {
+   KernelPatcher::LookupPatch noccsPatch {currentGraphics,
+    reinterpret_cast<const uint8_t *>(TGLNoCCS::Key),
+    reinterpret_cast<const uint8_t *>(TGLNoCCS::Replacement),
+    TGLNoCCS::Length,1};
+   patcher.applyLookupPatch(&noccsPatch,noccsSite,TGLNoCCS::Length+1);
+   noccsOK=!memcmp(noccsSite,TGLNoCCS::Replacement,TGLNoCCS::Length);
+  }
+  patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLCCSMultiContextDisableReady",noccsOK);
  }
  if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
     const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";

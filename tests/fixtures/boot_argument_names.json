@@ -143,6 +143,7 @@
     "-wxebeta"
   ],
   "-wex-noaccel": [],
+  "-wex-noccs": [],
   "-wex-display-trace": [],
   "-wex-adlp-readout": [],
   "-wex-adlp-load-only": [],
