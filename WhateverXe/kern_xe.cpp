@@ -72,6 +72,7 @@
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_noccs.hpp"
 #include "kern_tgl_reset_restore.hpp"
+#include "kern_tgl_cdclk_repair.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -137,6 +138,13 @@ static TGLResetRestore::Snapshot tglResetGolden {};
 static uint32_t tglResetRestorePending;
 static uint32_t tglResetRestoreCounters[12] {1};
 static bool tglResetRestoreSerialize(void *,void *,OSSerialize *);
+// CDCLK repair (downstream-equivalent wiring for the 26.7.3 framebuffer).
+// schema, probes, repairs, declined, last select, last pll, last known,
+// last post-repair select.
+static bool tglCDClockSanitizeRequested,tglCDClockSanitizeReady;
+static uintptr_t tglCDClockProbeOriginal {},tglCDClockDisableOriginal {},tglCDClockSetOriginal {};
+static uint32_t tglCDClockSanitizeCounters[8] {1};
+static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *);
 static bool tglRPCSPowerReady;
 static uint32_t tglRPCSPowerWriter;
 static TGLRPCS::State tglRPCSPowerState{},tglRPCSPowerFailure{};
@@ -14123,6 +14131,49 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayStartupContract",contractRecord,sizeof(contractRecord));
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayHooksReady",adlsDisplayHooksReady);
    }
+   // CDCLK repair: the validated downstream wiring for this exact
+   // framebuffer. Resolve the controller's own probe/disable/set entries and
+   // route the probe so the EFI-left clock state is repaired before the
+   // driver's own clock path reads it. Nothing runs unless every exact
+   // anchor matches and the existing register-read route is installed.
+   {
+    tglCDClockSanitizeRequested=checkKernelArgument("-wex-cdclk-sanitize");
+    bool cdclkReady=!tglCDClockSanitizeRequested;
+    if(tglCDClockSanitizeRequested) {
+     const auto probe=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",address,size);
+     const auto disable=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController14disableCDClockEv",address,size);
+     const auto set=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy",address,size);
+     static const uint8_t probeEntry[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x48,0xFF,0x05,
+      0xD2,0x8C,0x07,0x00,0x48,0x8B,0xBF,0x40,0x0C,0x00,0x00,0xBE};
+     static const uint8_t disableEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xFE,0x48,0xFF,
+      0x05,0xCB,0x8D,0x07,0x00,0xBE,0x07,0x00};
+     static const uint8_t setEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+      0x53,0x50,0x49,0x89,0xF6,0x49,0x89,0xFD};
+     cdclkReady=callbackXE->orgTGLRegisterRead && size>0x6C516+sizeof(probeEntry) &&
+      probe==address+0x6C516 && disable==address+0x6C3BC && set==address+0x6BDA0 &&
+      !memcmp(reinterpret_cast<void *>(probe),probeEntry,sizeof(probeEntry)) &&
+      !memcmp(reinterpret_cast<void *>(disable),disableEntry,sizeof(disableEntry)) &&
+      !memcmp(reinterpret_cast<void *>(set),setEntry,sizeof(setEntry));
+     patcher.clearError();
+     if(cdclkReady) {
+      tglCDClockDisableOriginal=disable;tglCDClockSetOriginal=set;
+      KernelPatcher::RouteRequest route(
+       "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",
+       wrapTGLCDClockProbeRepair,tglCDClockProbeOriginal);
+      cdclkReady=patcher.routeMultiple(index,&route,1,address,size);
+      patcher.clearError();
+     }
+    }
+    tglCDClockSanitizeReady=cdclkReady;
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeReady",cdclkReady);
+    if(tglCDClockSanitizeRequested && cdclkReady)
+     if(auto live=OSSerializer::forTarget(nullptr,tglCDClockSanitizeSerialize)) {
+      IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeLive",live);live->release();
+     }
+   }
    tglRecordStartOrder(1,nullptr);
 			return true;
 		}
@@ -16691,6 +16742,11 @@ static bool tglGSYNCSerialize(void *,void *,OSSerialize *serializer) {
 }
 static bool tglResetRestoreSerialize(void *,void *,OSSerialize *serializer) {
  uint32_t q[12];for(unsigned i=0;i<12;++i)q[i]=__atomic_load_n(tglResetRestoreCounters+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[8];for(unsigned i=0;i<8;++i)q[i]=__atomic_load_n(tglCDClockSanitizeCounters+i,__ATOMIC_RELAXED);
  auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
@@ -20176,6 +20232,39 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		}
 		break;
 	}
+}
+
+uint64_t XE::wrapTGLCDClockProbeRepair(void *controller) {
+ // Repair the EFI-left CDCLK state before the native probe reads it: the
+ // controller's own disable/set entries re-latch from the running DPLL.
+ // Same guards as the validated downstream build; never write on a failed read.
+ uint32_t select=TGLCDClockRepair::ReadFailed,pll=TGLCDClockRepair::ReadFailed;
+ uint32_t post=TGLCDClockRepair::ReadFailed;
+ if(controller && callbackXE->orgTGLRegisterRead) {
+  auto device=*reinterpret_cast<void **>(static_cast<uint8_t *>(controller)+0xC40);
+  if(device) {
+   auto rd=FunctionCast(wrapTGLRegisterRead,callbackXE->orgTGLRegisterRead);
+   select=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
+   pll=rd(device,TGLCDClockRepair::Dpll)>>TGLCDClockRepair::DpllShift;
+   if(select!=TGLCDClockRepair::ReadFailed)__atomic_fetch_add(&tglCDClockSanitizeCounters[1],1U,__ATOMIC_RELAXED);
+   const auto decision=TGLCDClockRepair::decide(select,pll);
+   if(decision.repair && tglCDClockDisableOriginal && tglCDClockSetOriginal) {
+    reinterpret_cast<void (*)(void *)>(tglCDClockDisableOriginal)(controller);
+    reinterpret_cast<void (*)(void *,uint64_t)>(tglCDClockSetOriginal)(controller,decision.hz);
+    post=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
+    __atomic_fetch_add(&tglCDClockSanitizeCounters[2],1U,__ATOMIC_RELAXED);
+   } else if(select==TGLCDClockRepair::ReadFailed || (decision.repair==false && !TGLCDClockRepair::accepted(select))) {
+    __atomic_fetch_add(&tglCDClockSanitizeCounters[3],1U,__ATOMIC_RELAXED);
+   }
+   const auto record=TGLCDClockRepair::record(select,pll,decision.repair,post);
+   __atomic_store_n(&tglCDClockSanitizeCounters[4],record.select,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[5],record.pll,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[6],record.known,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[7],record.post,__ATOMIC_RELAXED);
+  }
+ }
+ if(!tglCDClockProbeOriginal)return 0;
+ return reinterpret_cast<uint64_t (*)(void *)>(tglCDClockProbeOriginal)(controller);
 }
 
 void XE::wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t value) {

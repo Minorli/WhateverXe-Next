@@ -143,6 +143,7 @@
     "-wxebeta"
   ],
   "-wex-noaccel": [],
+  "-wex-cdclk-sanitize": [],
   "-wex-noccs": [],
   "-wex-reset-restore": [],
   "-wex-display-trace": [],
