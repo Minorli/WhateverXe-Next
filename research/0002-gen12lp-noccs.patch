@@ -1,0 +1,160 @@
+diff --git a/WhateverXe/kern_tgl_noccs.hpp b/WhateverXe/kern_tgl_noccs.hpp
+new file mode 100644
+index 0000000..7ae6a4f
+--- /dev/null
++++ b/WhateverXe/kern_tgl_noccs.hpp
+@@ -0,0 +1,37 @@
++// Intel Gen12 LP PRM Vol14 "SVSM: Dual Context - Invalidate hang": the
++// scheduler must keep RCS and CCS from running in parallel. Apple's
++// accelerator personality overrides the code default via the
++// EnableMultiContext key, so compute contexts run on the CCS against the
++// documented restriction (upstream issue #163). Renaming the key makes
++// populateAccelConfig read its own default 0; the driver then takes its
++// existing "Multi-Context (Compute Command Streamer) Disabled!" path and
++// compute runs on the RCS, as on Linux i915 for this generation.
++#ifndef kern_tgl_noccs_hpp
++#define kern_tgl_noccs_hpp
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++namespace TGLNoCCS {
++// Same length including the terminating NUL so the rename cannot disturb
++// any neighbouring literal in the donor's __cstring section.
++constexpr char Key[]="EnableMultiContext";
++constexpr char Replacement[]="WEXDisableMultiCtx";
++constexpr size_t Length=sizeof(Key);
++static_assert(sizeof(Key)==sizeof(Replacement),"key rename must preserve length");
++// Offset of the sole standalone key string, or Size when absent, ambiguous
++// or truncated. A match must start at a literal boundary; the key includes
++// its NUL so no right-hand boundary check is needed.
++inline size_t site(const void *base,size_t size) {
++ const auto *bytes=static_cast<const uint8_t *>(base);
++ size_t found=size;
++ if(size<Length)return size;
++ for(size_t i=0;i+Length<=size;++i) {
++  if(bytes[i]!=Key[0] || memcmp(bytes+i,Key,Length))continue;
++  if(i && bytes[i-1])continue;
++  if(found!=size)return size;
++  found=i;
++ }
++ return found;
++}
++}
++#endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 0d37cea..0259133 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -70,6 +70,7 @@
+ #include "kern_tgl_csb.hpp"
+ #include "kern_tgl_context_cache.hpp"
+ #include "kern_tgl_gsync.hpp"
++#include "kern_tgl_noccs.hpp"
+ #include "kern_tgl_rpcs.hpp"
+ #include "kern_tgl_vm.hpp"
+ #include "kern_tgl_ppgtt.hpp"
+@@ -11827,6 +11828,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
+   patcher.clearError();return ready;
+  }
++ // Gen12 LP PRM Vol14 "SVSM: Dual Context - Invalidate hang": keep RCS and
++ // CCS from running in parallel. Opt-in -wex-noccs renames the personality
++ // key so populateAccelConfig reads its own default 0; the donor then logs
++ // "Multi-Context (Compute Command Streamer) Disabled!" and compute runs on
++ // the RCS, as on Linux i915. Upstream #163 validated this rename on the
++ // same 26.7.3 donor, where the key occurs exactly once in __cstring.
++ const bool noccsRequested=checkKernelArgument("-wex-noccs");
++ bool noccsOK=!noccsRequested;
++ if(noccsRequested) {
++  const auto noccsAt=TGLNoCCS::site(reinterpret_cast<void *>(address),size);
++  auto noccsSite=reinterpret_cast<uint8_t *>(address+noccsAt);
++  if(noccsAt<size) {
++   KernelPatcher::LookupPatch noccsPatch {currentGraphics,
++    reinterpret_cast<const uint8_t *>(TGLNoCCS::Key),
++    reinterpret_cast<const uint8_t *>(TGLNoCCS::Replacement),
++    TGLNoCCS::Length,1};
++   patcher.applyLookupPatch(&noccsPatch,noccsSite,TGLNoCCS::Length+1);
++   noccsOK=!memcmp(noccsSite,TGLNoCCS::Replacement,TGLNoCCS::Length);
++  }
++  patcher.clearError();
++  IORegistryEntry::getRegistryRoot()->setProperty("TGLCCSMultiContextDisableReady",noccsOK);
++ }
+  if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
+     const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
+     const auto target=patcher.solveSymbol(index,symbol,address,size);
+diff --git a/tests/fixtures/boot_argument_names.json b/tests/fixtures/boot_argument_names.json
+index f6a6c31..5095321 100644
+--- a/tests/fixtures/boot_argument_names.json
++++ b/tests/fixtures/boot_argument_names.json
+@@ -143,6 +143,7 @@
+     "-wxebeta"
+   ],
+   "-wex-noaccel": [],
++  "-wex-noccs": [],
+   "-wex-display-trace": [],
+   "-wex-adlp-readout": [],
+   "-wex-adlp-load-only": [],
+diff --git a/tests/tgl_noccs.cpp b/tests/tgl_noccs.cpp
+new file mode 100644
+index 0000000..928c8c6
+--- /dev/null
++++ b/tests/tgl_noccs.cpp
+@@ -0,0 +1,58 @@
++#include "kern_tgl_noccs.hpp"
++#include <cassert>
++#include <cstring>
++#include <string>
++#include <vector>
++int main() {
++ using namespace TGLNoCCS;
++ static_assert(Length==19,"key length with NUL");
++ // Exact standalone key at several offsets, including the very end. A real
++ // __cstring literal is preceded by the previous literal's NUL.
++ for(size_t front: {size_t(0),size_t(1),size_t(7),size_t(64)}) {
++  std::vector<uint8_t> image(front+Length,0x41);
++  if(front)image[front-1]=0;
++  memcpy(image.data()+front,Key,Length);
++  assert(site(image.data(),image.size())==front);
++ }
++ // An image too small for the key reports no site.
++ {
++  std::vector<uint8_t> image(Length-1,0);
++  memcpy(image.data(),Key,Length-1);
++  assert(site(image.data(),image.size())==image.size());
++  assert(site(image.data(),0)==0);
++ }
++ // A second occurrence makes the target ambiguous and must be refused.
++ {
++  std::vector<uint8_t> image(4*Length,0x55);
++  memcpy(image.data()+Length,Key,Length);
++  memcpy(image.data()+2*Length+1,Key,Length);
++  assert(site(image.data(),image.size())==image.size());
++ }
++ // A match that starts inside a longer literal is not the personality key.
++ {
++  std::vector<uint8_t> image(3*Length+4,0);
++  memcpy(image.data()+2,Key,Length);
++  image[1]='X';
++  assert(site(image.data(),image.size())==image.size());
++ }
++ // The rename preserves the byte length and the NUL terminator.
++ {
++  std::vector<uint8_t> image(Length+8,0xCC);
++  memcpy(image.data()+3,Key,Length);
++  image[2]=0;
++  const auto at=site(image.data(),image.size());
++  assert(at==3);
++  memcpy(image.data()+at,Replacement,Length);
++  assert(image[at+Length-1]==0);
++  assert(memcmp(image.data()+at,Key,Length));
++  assert(std::string(reinterpret_cast<char *>(image.data()+at))=="WEXDisableMultiCtx");
++  assert(image[at+Length]==0xCC);
++ }
++ // A NUL-terminated literal directly before the key is a valid boundary.
++ {
++  std::vector<uint8_t> image(64,0);
++  memcpy(image.data()+31,Key,Length);
++  image[30]=0;
++  assert(site(image.data(),image.size())==31);
++ }
++}
