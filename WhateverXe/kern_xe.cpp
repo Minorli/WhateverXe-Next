@@ -71,6 +71,7 @@
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_noccs.hpp"
+#include "kern_tgl_reset_restore.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -128,6 +129,14 @@ static bool tglSameTailRestoreEnabled;
 // pre-STOP value/ACK/valid. Sequential receipt, not an atomic GPU snapshot.
 static uint64_t tglGSYNCState[16] {1},tglGSYNCFailure[16] {};
 static bool tglGSYNCSerialize(void *,void *,OSSerialize *);
+// Startup-only register restore after a render reset (PRM Vol14, #163).
+// schema(1), passes, writes, verified, failed, declined, goldens,
+// last whitelist mask, last rcu, last gsync, last lncf mask, reserved.
+static bool tglResetRestoreRequested,tglResetRestoreEnabled;
+static TGLResetRestore::Snapshot tglResetGolden {};
+static uint32_t tglResetRestorePending;
+static uint32_t tglResetRestoreCounters[12] {1};
+static bool tglResetRestoreSerialize(void *,void *,OSSerialize *);
 static bool tglRPCSPowerReady;
 static uint32_t tglRPCSPowerWriter;
 static TGLRPCS::State tglRPCSPowerState{},tglRPCSPowerFailure{};
@@ -334,6 +343,8 @@ void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	if(result.resetOK && tglResetRestoreEnabled)
+		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
@@ -12856,6 +12867,12 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			tglResetRestoreRequested=checkKernelArgument("-wex-reset-restore");
+			tglResetRestoreEnabled=tglResetRestoreRequested && recoveryRequested && recoveryOK;
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLResetRestoreReady",tglResetRestoreEnabled);
+			if(tglResetRestoreEnabled) if(auto live=OSSerializer::forTarget(nullptr,tglResetRestoreSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetRestoreLive",live);live->release();
+			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -16672,6 +16689,11 @@ static bool tglGSYNCSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+static bool tglResetRestoreSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[12];for(unsigned i=0;i<12;++i)q[i]=__atomic_load_n(tglResetRestoreCounters+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
  TGLRPCS::State copy;
  if(__atomic_load_n(&tglHangPreStopState,__ATOMIC_ACQUIRE)==2)copy=tglRPCSPowerFailure;
@@ -16736,6 +16758,45 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
      __atomic_store_n(tglGSYNCState+7,r.after,__ATOMIC_RELAXED);
      __atomic_store_n(tglGSYNCState+10,n,__ATOMIC_RELAXED);
      __atomic_store_n(tglGSYNCState+12,1ULL,__ATOMIC_RELEASE);
+    }
+   }
+  }
+  // Startup-only register restore (#163): a golden snapshot of the clean boot
+  // is captured on the first qualified RCS submission and re-applied once
+  // after each successful reset, inside this existing forcewake bracket.
+  // Reads and writes stay on the same base as the GSYNC observation above.
+  if(tglResetRestoreEnabled && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
+   if(auto base=tglHostBase()) {
+    auto rr=[&](uint32_t reg)->uint32_t {return *reinterpret_cast<volatile uint32_t *>(base+reg);};
+    auto rw=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
+    if(!tglResetGolden.valid && n==0 && tglHost.startingOwner==renderWakeOwner &&
+       !__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE)) {
+     uint32_t whitelist[TGLResetRestore::WhitelistCount],lncf[TGLResetRestore::LncfCount];
+     for(unsigned i=0;i<TGLResetRestore::WhitelistCount;++i)whitelist[i]=rr(TGLResetRestore::WhitelistReg[i]);
+     for(unsigned i=0;i<TGLResetRestore::LncfCount;++i)lncf[i]=rr(TGLResetRestore::LncfFirst+i);
+     if(TGLResetRestore::sample(whitelist,rr(TGLResetRestore::RcuModeReg),rr(TGLResetRestore::GsyncReg),lncf,tglResetGolden)) {
+      __atomic_fetch_add(&tglResetRestoreCounters[6],1U,__ATOMIC_RELAXED);
+      if(auto data=OSData::withBytes(&tglResetGolden,sizeof(tglResetGolden))) {
+       IORegistryEntry::getRegistryRoot()->setProperty("TGLResetGolden",data);data->release();
+      }
+     }
+    }
+    if(__atomic_exchange_n(&tglResetRestorePending,0U,__ATOMIC_ACQ_REL)) {
+     if(TGLResetRestore::passWanted(true,tglResetGolden.valid,1)) {
+      const auto r=TGLResetRestore::restore(tglResetGolden,rr,rw);
+      __atomic_fetch_add(&tglResetRestoreCounters[1],1U,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[2],r.written,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[3],r.verified,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[4],r.failed,__ATOMIC_RELAXED);
+      if(r.declined)__atomic_fetch_add(&tglResetRestoreCounters[5],1U,__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[7],r.plan.whitelistMask,__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[8],unsigned(r.plan.rcu),__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[9],unsigned(r.plan.gsync),__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[10],r.plan.lncfMask,__ATOMIC_RELAXED);
+     } else {
+      // Pending with no clean-boot snapshot: never write from a post-reset view.
+      __atomic_fetch_add(&tglResetRestoreCounters[5],1U,__ATOMIC_RELAXED);
+     }
     }
    }
   }
