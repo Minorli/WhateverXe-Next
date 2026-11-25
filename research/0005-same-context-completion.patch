@@ -1,5 +1,5 @@
 diff --git a/WhateverXe/kern_tgl_csb.hpp b/WhateverXe/kern_tgl_csb.hpp
-index 3b008a0..0a37aef 100644
+index 3b008a0..8c34f3c 100644
 --- a/WhateverXe/kern_tgl_csb.hpp
 +++ b/WhateverXe/kern_tgl_csb.hpp
 @@ -60,6 +60,10 @@ inline Event classify(uint64_t raw) {
@@ -39,8 +39,56 @@ index 3b008a0..0a37aef 100644
  // The native handlers retain detail4 in their dependency wait queue and skip
  // queue-capacity retirement. Only qualify signal mode; polling switches and
  // other unfinished causes require separate evidence. The caller also checks
+@@ -148,6 +164,16 @@ inline Handler handlerFor(const Event &event) {
+ 	return Handler::Invalid;
+ }
+ 
++// The donor's ContextStatusBufferValidate (0x3C3E6) confirms only the first
++// item being retired. For a same-context completion (away == to) the second
++// item is the one promoted into the active slot, so it must also belong to
++// the context the event names; a normal away != to switch keeps the native
++// behavior unchanged. A mismatch or unreadable chain stays fatal.
++inline bool sameContextPromotionMatches(bool sameContext, uint32_t promotedContext,
++	uint32_t eventContext) {
++	return !sameContext || promotedContext == eventContext;
++}
++
+ enum class Error : uint8_t { None, NotInitialized, InvalidPointer, Unavailable, Rejected };
+ enum class Source : uint8_t { HWSP, RetriedHWSP, MMIO };
+ 
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 8f0827a..e5a6c28 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -16099,9 +16099,25 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
+    // a handler whose two-item precondition is not met. Do not skip/retire it.
+    const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+    if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
+-    const uint32_t words[] {entry.flags,entry.identity};
++    const uint32_t words[] {entry.flags,entry.identity,active};
+     tglHostCSBFatal("ElementSwitch-second-item-null",words);
+    }
++   if(active<=1 && event.away==event.to) {
++    // Same-context completion: the second item is promoted into the active
++    // slot. The validator checked only the first item, so verify the
++    // promoted item's context is the one the event names. The item pointer
++    // was non-null above and the native handler dereferences the same chain
++    // immediately after, so this adds no new exposure. An unreadable chain
++    // reports an impossible id and stays fatal.
++    const auto item=*reinterpret_cast<uint8_t *const *>(io.streamer+0x38+active*16);
++    const auto context=item ? *reinterpret_cast<uint8_t *const *>(item) : nullptr;
++    uint32_t promoted=UINT32_MAX;
++    if(context) memcpy(&promoted,context+0x7c,4);
++    if(!TGLCSB::sameContextPromotionMatches(true,promoted,event.to.id)) {
++     const uint32_t words[] {entry.flags,entry.identity,active,promoted,event.to.id};
++     tglHostCSBFatal("SameContextComplete-promoted-context-mismatch",words);
++    }
++   }
+   }
+   tglCSBMethods[handler](streamer,&entry);
+   if (record) {
 diff --git a/tests/tgl_csb.cpp b/tests/tgl_csb.cpp
-index a8cf54a..2418b60 100644
+index a8cf54a..bc4dd16 100644
 --- a/tests/tgl_csb.cpp
 +++ b/tests/tgl_csb.cpp
 @@ -100,8 +100,26 @@ static void eventTests() {
@@ -72,7 +120,20 @@ index a8cf54a..2418b60 100644
  	for (unsigned detail = 6; detail <= 15; ++detail) {
  		check(1, 2, false, detail, Kind::Invalid);
  		check(1, idle, true, detail, Kind::Invalid);
-@@ -137,14 +155,14 @@ int main(int argc, char **argv) {
+@@ -109,6 +127,12 @@ static void eventTests() {
+ 	check(idle, 1, false, 0, Kind::Invalid);
+ 	check(1, 2, false, 5, Kind::Invalid);
+ 	assert(classify(Sentinel).kind == Kind::Invalid);
++	// Same-context completion admission: the promoted second item must be
++	// the event's target context; normal away!=to switches are unchanged.
++	assert(sameContextPromotionMatches(false,11,10));   // normal 10->11 / B11
++	assert(sameContextPromotionMatches(true,10,10));    // 10->10 / B10
++	assert(!sameContextPromotionMatches(true,11,10));   // 10->10 / B11
++	assert(!sameContextPromotionMatches(true,UINT32_MAX,10)); // unreadable chain
+ 	// Payload metadata survives classification, even when a handler ignores it.
+ 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
+ 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
+@@ -137,14 +161,14 @@ int main(int argc, char **argv) {
  	}
  	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
  	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
@@ -90,7 +151,7 @@ index a8cf54a..2418b60 100644
  	{
  		State state; IO io; fresh(state, io); io.tail = 4;
  		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
-@@ -155,10 +173,10 @@ int main(int argc, char **argv) {
+@@ -155,10 +179,10 @@ int main(int argc, char **argv) {
  			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
  			++accepted; return true;
  		};
@@ -105,7 +166,7 @@ index a8cf54a..2418b60 100644
  	}
  	// Independent expected modular order for every valid head/tail combination.
  	for (unsigned head = 0; head < 12; ++head) {
-@@ -253,5 +271,5 @@ int main(int argc, char **argv) {
+@@ -253,5 +277,5 @@ int main(int argc, char **argv) {
  		State state; IO io; Consumer accept {io};
  		assert(drain(state, io, accept) == Error::NotInitialized && io.tailReads == 0);
  	}
