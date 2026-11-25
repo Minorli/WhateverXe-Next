@@ -61,6 +61,10 @@ inline Event classify(uint64_t raw) {
 		(lo & 1) != 0, (lo & 4) != 0, Kind::Invalid};
 	if (raw == Sentinel)
 		return event;
+	if (!raw)
+		// r103: an all-zero entry is a cleared slot, not a context-0
+		// completion; it stays unclassified and fatal.
+		return event;
 	if (event.newQueue) {
 		if (event.away.idle()) {
 			// PRM3 switch detail is X; no active context can be retired.
@@ -126,6 +130,14 @@ enum class Handler : uint8_t {
 	Invalid, IdleToActive, NewQueue, ElementSwitch, ActiveToIdle,
 	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
 };
+
+// csbProcessIdleToActive clears both slots of the old active port. A
+// same-context completion only evidences the current element, so a non-null
+// second slot is unfinished work the dispatch would silently drop; the
+// caller must keep that case fatal instead of dispatching.
+inline bool sameContextPendingWork(uint32_t active, const void *const *slots) {
+	return active <= 1 && slots != nullptr && slots[1] != nullptr;
+}
 
 // The native handlers retain detail4 in their dependency wait queue and skip
 // queue-capacity retirement. Only qualify signal mode; polling switches and

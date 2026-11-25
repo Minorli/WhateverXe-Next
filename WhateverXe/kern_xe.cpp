@@ -16087,6 +16087,18 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
    default: return false;
   }
+  if(handler==0 && event.kind==TGLCSB::Kind::SameContextComplete) {
+   // The donor's IdleToActive entry clears both slots of the old active
+   // port. This completion only retires the current element; a non-null
+   // second slot is unfinished work the dispatch would drop, so keep the
+   // r113 contract fatal with a distinct reason instead.
+   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+   if(TGLCSB::sameContextPendingWork(active,
+      reinterpret_cast<const void *const *>(io.streamer+0x30+active*16))) {
+    const uint32_t words[] {entry.flags,entry.identity};
+    tglHostCSBFatal("SameContextComplete-pending-second-item",words);
+   }
+  }
   // Original validators still run inside handlers. No manufactured legacy
   // flags, forced bank promotion, or pretend completion for unsupported waits.
   if (TGLCSB::nativeSemaphoreWait(event) &&

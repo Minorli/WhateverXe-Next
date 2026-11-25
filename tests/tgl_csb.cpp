@@ -107,6 +107,9 @@ static void eventTests() {
 	assert(classify(0x0001000000010000ULL).kind == Kind::SameContextComplete);
 	// The panic raw itself: context 10, equal counters, detail 0.
 	assert(classify(0x0005000000050000ULL).kind == Kind::SameContextComplete);
+	// r103's all-zero entry stays fatal; the completion path must not
+	// legalize a cleared slot.
+	assert(classify(0).kind == Kind::Invalid);
 	{
 		const auto event = classify(0x0005000000050000ULL);
 		assert(handlerFor(event) == Handler::IdleToActive);
@@ -123,6 +126,15 @@ static void eventTests() {
 	check(idle, 1, false, 0, Kind::Invalid);
 	check(1, 2, false, 5, Kind::Invalid);
 	assert(classify(Sentinel).kind == Kind::Invalid);
+	// Dispatch safety: only a null second slot keeps the same-context
+	// completion lossless (the handler clears both old-port slots).
+	{
+		const void *empty[2] {reinterpret_cast<const void *>(1), nullptr};
+		const void *pending[2] {reinterpret_cast<const void *>(1), reinterpret_cast<const void *>(2)};
+		assert(!sameContextPendingWork(0, empty) && !sameContextPendingWork(1, empty));
+		assert(sameContextPendingWork(0, pending) && sameContextPendingWork(1, pending));
+		assert(!sameContextPendingWork(2, pending) && !sameContextPendingWork(0, nullptr));
+	}
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
