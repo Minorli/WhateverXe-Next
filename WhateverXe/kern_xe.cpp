@@ -16097,25 +16097,40 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    // donor's validator had checked only the FIRST item. Keep this fatal but
    // preserve the already captured notification/bank history before calling
    // a handler whose two-item precondition is not met. Do not skip/retire it.
+   // Distinct reasons: only entry[0]/entry[1] reach the panic text.
    const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
-   if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
-    const uint32_t words[] {entry.flags,entry.identity,active};
+   if (active>1) {
+    const uint32_t words[] {entry.flags,entry.identity};
+    tglHostCSBFatal("ElementSwitch-invalid-active-port",words);
+   }
+   if (!*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
+    const uint32_t words[] {entry.flags,entry.identity};
     tglHostCSBFatal("ElementSwitch-second-item-null",words);
    }
-   if(active<=1 && event.away==event.to) {
+   if(event.away==event.to) {
     // Same-context completion: the second item is promoted into the active
-    // slot. The validator checked only the first item, so verify the
-    // promoted item's context is the one the event names. The item pointer
-    // was non-null above and the native handler dereferences the same chain
-    // immediately after, so this adds no new exposure. An unreadable chain
-    // reports an impossible id and stays fatal.
-    const auto item=*reinterpret_cast<uint8_t *const *>(io.streamer+0x38+active*16);
-    const auto context=item ? *reinterpret_cast<uint8_t *const *>(item) : nullptr;
-    uint32_t promoted=UINT32_MAX;
-    if(context) memcpy(&promoted,context+0x7c,4);
-    if(!TGLCSB::sameContextPromotionMatches(true,promoted,event.to.id)) {
-     const uint32_t words[] {entry.flags,entry.identity,active,promoted,event.to.id};
-     tglHostCSBFatal("SameContextComplete-promoted-context-mismatch",words);
+    // slot and the validator checked only the first item. Verify the
+    // promoted item's context with nofault reads that each check success;
+    // an unreadable chain is a controlled fatal. Skip when the first slot
+    // is empty so the native validator's own cold.1 precedence is kept.
+    const auto first=*reinterpret_cast<void *const *>(io.streamer+0x30+active*16);
+    if(first && tglVM.nofault) {
+     const auto item=*reinterpret_cast<uintptr_t *>(io.streamer+0x38+active*16);
+     uint64_t context=0;uint32_t promoted=UINT32_MAX;bool readsOk=false;
+     if((item>>47)==0x1FFFF && tglVM.nofault(item,reinterpret_cast<uint64_t>(&context),8)==8 &&
+        (context>>47)==0x1FFFF && tglVM.nofault(context+0x7c,reinterpret_cast<uint64_t>(&promoted),4)==4)
+      readsOk=true;
+     const auto state=TGLCSB::promotedItemState(true,readsOk,promoted,event.to.id);
+     if(state==TGLCSB::PromotedItem::Mismatch) {
+      const uint32_t words[] {entry.flags,entry.identity};
+      tglHostCSBFatal("SameContextComplete-promoted-context-mismatch",words);
+     } else if(state==TGLCSB::PromotedItem::Unreadable) {
+      const uint32_t words[] {entry.flags,entry.identity};
+      tglHostCSBFatal("SameContextComplete-promoted-context-unreadable",words);
+     }
+    } else if(first && !tglVM.nofault) {
+     const uint32_t words[] {entry.flags,entry.identity};
+     tglHostCSBFatal("SameContextComplete-promoted-context-unreadable",words);
     }
    }
   }

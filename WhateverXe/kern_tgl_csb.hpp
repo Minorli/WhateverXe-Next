@@ -166,12 +166,17 @@ inline Handler handlerFor(const Event &event) {
 
 // The donor's ContextStatusBufferValidate (0x3C3E6) confirms only the first
 // item being retired. For a same-context completion (away == to) the second
-// item is the one promoted into the active slot, so it must also belong to
-// the context the event names; a normal away != to switch keeps the native
-// behavior unchanged. A mismatch or unreadable chain stays fatal.
-inline bool sameContextPromotionMatches(bool sameContext, uint32_t promotedContext,
-	uint32_t eventContext) {
-	return !sameContext || promotedContext == eventContext;
+// item is promoted into the active slot, so it must also belong to the
+// context the event names; a normal away != to switch keeps the native
+// behavior unchanged. Both reads (the item's context pointer and
+// context+0x7c) must succeed; an unreadable chain is a controlled fatal,
+// never an uncontrolled access fault.
+enum class PromotedItem : uint8_t { Accept, Mismatch, Unreadable };
+inline PromotedItem promotedItemState(bool sameContext, bool readsOk,
+	uint32_t promotedContext, uint32_t eventContext) {
+	if (!sameContext) return PromotedItem::Accept;
+	if (!readsOk) return PromotedItem::Unreadable;
+	return promotedContext == eventContext ? PromotedItem::Accept : PromotedItem::Mismatch;
 }
 
 enum class Error : uint8_t { None, NotInitialized, InvalidPointer, Unavailable, Rejected };

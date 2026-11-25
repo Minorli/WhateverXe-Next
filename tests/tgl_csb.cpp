@@ -129,10 +129,10 @@ static void eventTests() {
 	assert(classify(Sentinel).kind == Kind::Invalid);
 	// Same-context completion admission: the promoted second item must be
 	// the event's target context; normal away!=to switches are unchanged.
-	assert(sameContextPromotionMatches(false,11,10));   // normal 10->11 / B11
-	assert(sameContextPromotionMatches(true,10,10));    // 10->10 / B10
-	assert(!sameContextPromotionMatches(true,11,10));   // 10->10 / B11
-	assert(!sameContextPromotionMatches(true,UINT32_MAX,10)); // unreadable chain
+	assert(promotedItemState(false,false,11,10)==PromotedItem::Accept); // normal switch
+	assert(promotedItemState(true,true,10,10)==PromotedItem::Accept);   // 10->10 / B10
+	assert(promotedItemState(true,true,11,10)==PromotedItem::Mismatch); // 10->10 / B11
+	assert(promotedItemState(true,false,UINT32_MAX,10)==PromotedItem::Unreadable);
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
