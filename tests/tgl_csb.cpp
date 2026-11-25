@@ -102,17 +102,18 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
 	// Captured r82 event3 and the 2026-11-24 panic raw share one class:
 	// same context, equal counters, no new queue, detail 0. i915 treats this
-	// as a non-promote completion and the donor dispatches BSF(0) to
-	// csbProcessIdleToActive, so it is now classified instead of fatal.
-	assert(classify(0x0001000000010000ULL).kind == Kind::SameContextComplete);
+	// as a non-promote completion; the donor's csbProcessElementSwitch is the
+	// exactly-once retirement path for the active group's first item, so it
+	// is now classified as ElementComplete instead of fatal.
+	assert(classify(0x0001000000010000ULL).kind == Kind::ElementComplete);
 	// The panic raw itself: context 10, equal counters, detail 0.
-	assert(classify(0x0005000000050000ULL).kind == Kind::SameContextComplete);
+	assert(classify(0x0005000000050000ULL).kind == Kind::ElementComplete);
 	// r103's all-zero entry stays fatal; the completion path must not
 	// legalize a cleared slot.
 	assert(classify(0).kind == Kind::Invalid);
 	{
 		const auto event = classify(0x0005000000050000ULL);
-		assert(handlerFor(event) == Handler::IdleToActive);
+		assert(handlerFor(event) == Handler::ElementSwitch);
 		const auto entry = legacyEntry(event);
 		assert(entry.flags == 0x8010); // bit4 complete | bit15 same submission
 	}
@@ -126,24 +127,6 @@ static void eventTests() {
 	check(idle, 1, false, 0, Kind::Invalid);
 	check(1, 2, false, 5, Kind::Invalid);
 	assert(classify(Sentinel).kind == Kind::Invalid);
-	// Dispatch admission: every failure mode keeps the r113 contract fatal.
-	// Invalid port indices are refused before any slot address is used
-	// (the native handler computes 1-active and offsets from it).
-	{
-		const void *some=reinterpret_cast<const void *>(1);
-		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-		assert(sameContextAdmit(1,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-		for(uint32_t active: {2U,3U,0xFFFFFFFFU})
-			assert(sameContextAdmit(active,nullptr,some,10,10)==SameContextAdmit::InvalidPort);
-		assert(sameContextAdmit(0,some,some,10,10)==SameContextAdmit::PendingSecondItem);
-		assert(sameContextAdmit(1,some,nullptr,10,10)==SameContextAdmit::PendingSecondItem);
-		assert(sameContextAdmit(0,nullptr,nullptr,10,10)==SameContextAdmit::NoSubject);
-		// Subject must be the context the event names; an unreadable chain
-		// (impossible id) classifies as a mismatch and stays fatal.
-		assert(sameContextAdmit(0,nullptr,some,11,10)==SameContextAdmit::ContextMismatch);
-		assert(sameContextAdmit(0,nullptr,some,UINT32_MAX,10)==SameContextAdmit::ContextMismatch);
-		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-	}
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
@@ -172,7 +155,7 @@ int main(int argc, char **argv) {
 	}
 	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
 	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
-	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::IdleToActive);
+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::ElementSwitch);
 	for (unsigned detail = 1; detail <= 4; ++detail) {
 		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
 			== Handler::IncompleteElementSwitch);

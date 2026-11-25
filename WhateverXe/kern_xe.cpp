@@ -16087,35 +16087,6 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
    default: return false;
   }
-  if(handler==0 && event.kind==TGLCSB::Kind::SameContextComplete) {
-   // The donor's IdleToActive entry computes 1-active and slot offsets
-   // from the port index, clears both old-port slots and only then
-   // promotes. Admit the dispatch only when the retired element provably
-   // matches the event; every other combination stays r113-fatal with a
-   // distinct reason. An unreadable item->context chain reports an
-   // impossible subject id and classifies as a mismatch.
-   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
-   const void *second=nullptr,*first=nullptr;
-   uint32_t subject=UINT32_MAX;
-   if(active<=1) {
-    first=*reinterpret_cast<void *const *>(io.streamer+0x30+active*16);
-    second=*reinterpret_cast<void *const *>(io.streamer+0x38+active*16);
-    if(first) {
-     const auto context=*reinterpret_cast<uint8_t *const *>(first);
-     if(context) memcpy(&subject,context+0x7c,4);
-    }
-   }
-   const auto admit=TGLCSB::sameContextAdmit(active,second,first,subject,event.to.id);
-   if(admit!=TGLCSB::SameContextAdmit::Dispatch) {
-    const char *reason=
-     admit==TGLCSB::SameContextAdmit::InvalidPort?"SameContextComplete-invalid-port":
-     admit==TGLCSB::SameContextAdmit::PendingSecondItem?"SameContextComplete-pending-second-item":
-     admit==TGLCSB::SameContextAdmit::NoSubject?"SameContextComplete-no-subject":
-     "SameContextComplete-context-mismatch";
-    const uint32_t words[] {entry.flags,entry.identity,active,subject};
-    tglHostCSBFatal(reason,words);
-   }
-  }
   // Original validators still run inside handlers. No manufactured legacy
   // flags, forced bank promotion, or pretend completion for unsupported waits.
   if (TGLCSB::nativeSemaphoreWait(event) &&

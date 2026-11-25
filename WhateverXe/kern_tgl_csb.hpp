@@ -34,8 +34,7 @@ enum class Kind : uint8_t {
 	Invalid, IdleToActive, PreemptToIdle, IdlePreempt,
 	NewQueueComplete, NewQueueWait, NewQueuePreempt, LiteRestore,
 	ElementComplete, ElementWait,
-	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt,
-	SameContextComplete
+	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt
 };
 
 struct Event {
@@ -87,14 +86,16 @@ inline Event classify(uint64_t raw) {
 			if (!event.detail) event.kind = Kind::ElementComplete;
 			else if (event.detail <= 4) event.kind = Kind::ElementWait;
 		} else if (!event.detail) {
-			// Same-context element completion (to == away, equal counters, no
-			// new queue). Linux i915's gen12 parser treats this shape as an
-			// ordinary non-promote completion ("port0 completed, advanced to
-			// port1"); the donor's own dispatch also reaches
-			// csbProcessIdleToActive because legacy flags 0x8010 leave
-			// BSF(flags & 15) == BSF(0) == 0. Details 1-4 stay unclassified
-			// and fatal: i915's GEM_BUG_ON(switch_detail) rejects the same.
-			event.kind = Kind::SameContextComplete;
+			// Same-context (to == away, equal counters) completion. The
+			// donor's csbProcessElementSwitch is the native exactly-once
+			// retirement path for the active group's first item: it writes
+			// item+0x10 into the queue retirement cursor at
+			// scheduler[0xaa0 + index*8] + 0x4000, then promotes the second
+			// item within the same group. i915 likewise treats this shape as
+			// an ordinary non-promote completion. Same-context details 1-4
+			// stay unclassified and fatal, matching i915's
+			// GEM_BUG_ON(switch_detail) on the same path.
+			event.kind = Kind::ElementComplete;
 		}
 	}
 	return event;
@@ -131,28 +132,6 @@ enum class Handler : uint8_t {
 	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
 };
 
-// Admission for dispatching a SameContextComplete event through the
-// donor's IdleToActive entry, which toggles the active port and clears
-// BOTH old-port slots:
-// - the port index must be 0 or 1: the native handler computes 1-active
-//   and 16-byte slot offsets from it, so any other value addresses
-//   memory outside the two-port array;
-// - a non-null second item is unfinished work the clear would silently
-//   drop, so it stays fatal instead of dispatching;
-// - a null first item leaves the completion without a subject;
-// - the first item's context must be the context the event names, which
-//   is the verifiable correspondence between the event and the element
-//   being retired. An unreadable context chain classifies as a mismatch
-//   (the caller passes an impossible id) and stays fatal.
-enum class SameContextAdmit : uint8_t { Dispatch, InvalidPort, PendingSecondItem, NoSubject, ContextMismatch };
-inline SameContextAdmit sameContextAdmit(uint32_t active, const void *second,
- const void *first, uint32_t subjectContext, uint32_t eventContext) {
-	if (active > 1) return SameContextAdmit::InvalidPort;
-	if (second) return SameContextAdmit::PendingSecondItem;
-	if (!first) return SameContextAdmit::NoSubject;
-	if (subjectContext != eventContext) return SameContextAdmit::ContextMismatch;
-	return SameContextAdmit::Dispatch;
-}
 
 // The native handlers retain detail4 in their dependency wait queue and skip
 // queue-capacity retirement. Only qualify signal mode; polling switches and
@@ -165,10 +144,7 @@ inline bool nativeSemaphoreWait(const Event &event) {
 
 inline Handler handlerFor(const Event &event) {
 	switch (event.kind) {
-		case Kind::IdleToActive:
-		// Native BSF(0) lands on table[0] for same-context completions; its
-		// port toggle/old-slot clear is the completion advance.
-		case Kind::SameContextComplete: return Handler::IdleToActive;
+		case Kind::IdleToActive: return Handler::IdleToActive;
 		case Kind::NewQueueComplete: case Kind::NewQueueWait:
 		case Kind::NewQueuePreempt: case Kind::LiteRestore: return Handler::NewQueue;
 		case Kind::ElementComplete: return Handler::ElementSwitch;
