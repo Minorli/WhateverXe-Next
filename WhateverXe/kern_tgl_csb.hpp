@@ -164,6 +164,16 @@ inline Handler handlerFor(const Event &event) {
 	return Handler::Invalid;
 }
 
+// The donor's ContextStatusBufferValidate (0x3C3E6) confirms only the first
+// item being retired. For a same-context completion (away == to) the second
+// item is the one promoted into the active slot, so it must also belong to
+// the context the event names; a normal away != to switch keeps the native
+// behavior unchanged. A mismatch or unreadable chain stays fatal.
+inline bool sameContextPromotionMatches(bool sameContext, uint32_t promotedContext,
+	uint32_t eventContext) {
+	return !sameContext || promotedContext == eventContext;
+}
+
 enum class Error : uint8_t { None, NotInitialized, InvalidPointer, Unavailable, Rejected };
 enum class Source : uint8_t { HWSP, RetriedHWSP, MMIO };
 

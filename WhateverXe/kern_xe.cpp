@@ -16099,8 +16099,24 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    // a handler whose two-item precondition is not met. Do not skip/retire it.
    const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
    if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
-    const uint32_t words[] {entry.flags,entry.identity};
+    const uint32_t words[] {entry.flags,entry.identity,active};
     tglHostCSBFatal("ElementSwitch-second-item-null",words);
+   }
+   if(active<=1 && event.away==event.to) {
+    // Same-context completion: the second item is promoted into the active
+    // slot. The validator checked only the first item, so verify the
+    // promoted item's context is the one the event names. The item pointer
+    // was non-null above and the native handler dereferences the same chain
+    // immediately after, so this adds no new exposure. An unreadable chain
+    // reports an impossible id and stays fatal.
+    const auto item=*reinterpret_cast<uint8_t *const *>(io.streamer+0x38+active*16);
+    const auto context=item ? *reinterpret_cast<uint8_t *const *>(item) : nullptr;
+    uint32_t promoted=UINT32_MAX;
+    if(context) memcpy(&promoted,context+0x7c,4);
+    if(!TGLCSB::sameContextPromotionMatches(true,promoted,event.to.id)) {
+     const uint32_t words[] {entry.flags,entry.identity,active,promoted,event.to.id};
+     tglHostCSBFatal("SameContextComplete-promoted-context-mismatch",words);
+    }
    }
   }
   tglCSBMethods[handler](streamer,&entry);
