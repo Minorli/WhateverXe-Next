@@ -3058,12 +3058,21 @@ static bool tglAlderLakeNContextPublishSerialize(void *,void *,OSSerialize *seri
 // Both native banks retain their work items while the serialized streamer runs.
 // memcpy handles the donor's unaligned descriptor member at context+0x89.
 void tglHostBanks(uint8_t *streamer,uint64_t *q) {
+ // History receipts only. Read the four slot chains through nofault and
+ // check every hop: a non-null but unreadable item/context must record
+ // "unavailable" (id UINT64_MAX, identity 0), never fault ahead of the
+ // CSB admission guards that report a dedicated reason.
  memcpy(q,streamer+0x30,32);
  for (unsigned i=0;i<4;++i) {
   q[4+i]=UINT64_MAX;q[8+i]=0;
-  auto item=reinterpret_cast<uint8_t *>(q[i]);
-  auto ctx=item ? *reinterpret_cast<uint8_t **>(item) : nullptr;
-  if (ctx) {q[4+i]=*reinterpret_cast<uint32_t *>(ctx+0x7C);memcpy(q+8+i,ctx+0x89,8);}
+  const auto item=q[i];
+  uint64_t ctx=0,identity=0;uint32_t id=UINT32_MAX;
+  if(!item || !tglVM.nofault || (item>>47)!=0x1FFFF) continue;
+  if(tglVM.nofault(item,reinterpret_cast<uint64_t>(&ctx),8)!=8 || !ctx ||
+     (ctx>>47)!=0x1FFFF) continue;
+  if(tglVM.nofault(ctx+0x7c,reinterpret_cast<uint64_t>(&id),4)!=4) continue;
+  if(tglVM.nofault(ctx+0x89,reinterpret_cast<uint64_t>(&identity),8)!=8) continue;
+  q[4+i]=id;memcpy(q+8+i,&identity,8);
  }
 }
 
