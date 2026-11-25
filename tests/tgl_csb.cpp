@@ -126,14 +126,23 @@ static void eventTests() {
 	check(idle, 1, false, 0, Kind::Invalid);
 	check(1, 2, false, 5, Kind::Invalid);
 	assert(classify(Sentinel).kind == Kind::Invalid);
-	// Dispatch safety: only a null second slot keeps the same-context
-	// completion lossless (the handler clears both old-port slots).
+	// Dispatch admission: every failure mode keeps the r113 contract fatal.
+	// Invalid port indices are refused before any slot address is used
+	// (the native handler computes 1-active and offsets from it).
 	{
-		const void *empty[2] {reinterpret_cast<const void *>(1), nullptr};
-		const void *pending[2] {reinterpret_cast<const void *>(1), reinterpret_cast<const void *>(2)};
-		assert(!sameContextPendingWork(0, empty) && !sameContextPendingWork(1, empty));
-		assert(sameContextPendingWork(0, pending) && sameContextPendingWork(1, pending));
-		assert(!sameContextPendingWork(2, pending) && !sameContextPendingWork(0, nullptr));
+		const void *some=reinterpret_cast<const void *>(1);
+		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
+		assert(sameContextAdmit(1,nullptr,some,10,10)==SameContextAdmit::Dispatch);
+		for(uint32_t active: {2U,3U,0xFFFFFFFFU})
+			assert(sameContextAdmit(active,nullptr,some,10,10)==SameContextAdmit::InvalidPort);
+		assert(sameContextAdmit(0,some,some,10,10)==SameContextAdmit::PendingSecondItem);
+		assert(sameContextAdmit(1,some,nullptr,10,10)==SameContextAdmit::PendingSecondItem);
+		assert(sameContextAdmit(0,nullptr,nullptr,10,10)==SameContextAdmit::NoSubject);
+		// Subject must be the context the event names; an unreadable chain
+		// (impossible id) classifies as a mismatch and stays fatal.
+		assert(sameContextAdmit(0,nullptr,some,11,10)==SameContextAdmit::ContextMismatch);
+		assert(sameContextAdmit(0,nullptr,some,UINT32_MAX,10)==SameContextAdmit::ContextMismatch);
+		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
 	}
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);

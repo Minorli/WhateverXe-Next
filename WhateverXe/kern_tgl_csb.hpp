@@ -131,12 +131,27 @@ enum class Handler : uint8_t {
 	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
 };
 
-// csbProcessIdleToActive clears both slots of the old active port. A
-// same-context completion only evidences the current element, so a non-null
-// second slot is unfinished work the dispatch would silently drop; the
-// caller must keep that case fatal instead of dispatching.
-inline bool sameContextPendingWork(uint32_t active, const void *const *slots) {
-	return active <= 1 && slots != nullptr && slots[1] != nullptr;
+// Admission for dispatching a SameContextComplete event through the
+// donor's IdleToActive entry, which toggles the active port and clears
+// BOTH old-port slots:
+// - the port index must be 0 or 1: the native handler computes 1-active
+//   and 16-byte slot offsets from it, so any other value addresses
+//   memory outside the two-port array;
+// - a non-null second item is unfinished work the clear would silently
+//   drop, so it stays fatal instead of dispatching;
+// - a null first item leaves the completion without a subject;
+// - the first item's context must be the context the event names, which
+//   is the verifiable correspondence between the event and the element
+//   being retired. An unreadable context chain classifies as a mismatch
+//   (the caller passes an impossible id) and stays fatal.
+enum class SameContextAdmit : uint8_t { Dispatch, InvalidPort, PendingSecondItem, NoSubject, ContextMismatch };
+inline SameContextAdmit sameContextAdmit(uint32_t active, const void *second,
+ const void *first, uint32_t subjectContext, uint32_t eventContext) {
+	if (active > 1) return SameContextAdmit::InvalidPort;
+	if (second) return SameContextAdmit::PendingSecondItem;
+	if (!first) return SameContextAdmit::NoSubject;
+	if (subjectContext != eventContext) return SameContextAdmit::ContextMismatch;
+	return SameContextAdmit::Dispatch;
 }
 
 // The native handlers retain detail4 in their dependency wait queue and skip
