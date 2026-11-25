@@ -34,7 +34,8 @@ enum class Kind : uint8_t {
 	Invalid, IdleToActive, PreemptToIdle, IdlePreempt,
 	NewQueueComplete, NewQueueWait, NewQueuePreempt, LiteRestore,
 	ElementComplete, ElementWait,
-	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt
+	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt,
+	SameContextComplete
 };
 
 struct Event {
@@ -81,6 +82,15 @@ inline Event classify(uint64_t raw) {
 		} else if (!(event.away == event.to)) {
 			if (!event.detail) event.kind = Kind::ElementComplete;
 			else if (event.detail <= 4) event.kind = Kind::ElementWait;
+		} else if (!event.detail) {
+			// Same-context element completion (to == away, equal counters, no
+			// new queue). Linux i915's gen12 parser treats this shape as an
+			// ordinary non-promote completion ("port0 completed, advanced to
+			// port1"); the donor's own dispatch also reaches
+			// csbProcessIdleToActive because legacy flags 0x8010 leave
+			// BSF(flags & 15) == BSF(0) == 0. Details 1-4 stay unclassified
+			// and fatal: i915's GEM_BUG_ON(switch_detail) rejects the same.
+			event.kind = Kind::SameContextComplete;
 		}
 	}
 	return event;
@@ -128,7 +138,10 @@ inline bool nativeSemaphoreWait(const Event &event) {
 
 inline Handler handlerFor(const Event &event) {
 	switch (event.kind) {
-		case Kind::IdleToActive: return Handler::IdleToActive;
+		case Kind::IdleToActive:
+		// Native BSF(0) lands on table[0] for same-context completions; its
+		// port toggle/old-slot clear is the completion advance.
+		case Kind::SameContextComplete: return Handler::IdleToActive;
 		case Kind::NewQueueComplete: case Kind::NewQueueWait:
 		case Kind::NewQueuePreempt: case Kind::LiteRestore: return Handler::NewQueue;
 		case Kind::ElementComplete: return Handler::ElementSwitch;
