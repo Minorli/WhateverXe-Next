@@ -1,18 +1,8 @@
 diff --git a/WhateverXe/kern_tgl_csb.hpp b/WhateverXe/kern_tgl_csb.hpp
-index 3b008a0..389084b 100644
+index 3b008a0..0a37aef 100644
 --- a/WhateverXe/kern_tgl_csb.hpp
 +++ b/WhateverXe/kern_tgl_csb.hpp
-@@ -34,7 +34,8 @@ enum class Kind : uint8_t {
- 	Invalid, IdleToActive, PreemptToIdle, IdlePreempt,
- 	NewQueueComplete, NewQueueWait, NewQueuePreempt, LiteRestore,
- 	ElementComplete, ElementWait,
--	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt
-+	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt,
-+	SameContextComplete
- };
- 
- struct Event {
-@@ -60,6 +61,10 @@ inline Event classify(uint64_t raw) {
+@@ -60,6 +60,10 @@ inline Event classify(uint64_t raw) {
  		(lo & 1) != 0, (lo & 4) != 0, Kind::Invalid};
  	if (raw == Sentinel)
  		return event;
@@ -23,109 +13,37 @@ index 3b008a0..389084b 100644
  	if (event.newQueue) {
  		if (event.away.idle()) {
  			// PRM3 switch detail is X; no active context can be retired.
-@@ -81,6 +86,15 @@ inline Event classify(uint64_t raw) {
+@@ -81,6 +85,17 @@ inline Event classify(uint64_t raw) {
  		} else if (!(event.away == event.to)) {
  			if (!event.detail) event.kind = Kind::ElementComplete;
  			else if (event.detail <= 4) event.kind = Kind::ElementWait;
 +		} else if (!event.detail) {
-+			// Same-context element completion (to == away, equal counters, no
-+			// new queue). Linux i915's gen12 parser treats this shape as an
-+			// ordinary non-promote completion ("port0 completed, advanced to
-+			// port1"); the donor's own dispatch also reaches
-+			// csbProcessIdleToActive because legacy flags 0x8010 leave
-+			// BSF(flags & 15) == BSF(0) == 0. Details 1-4 stay unclassified
-+			// and fatal: i915's GEM_BUG_ON(switch_detail) rejects the same.
-+			event.kind = Kind::SameContextComplete;
++			// Same-context (to == away, equal counters) completion. The
++			// donor's csbProcessElementSwitch is the native exactly-once
++			// retirement path for the active group's first item: it writes
++			// item+0x10 into the queue retirement cursor at
++			// scheduler[0xaa0 + index*8] + 0x4000, then promotes the second
++			// item within the same group. i915 likewise treats this shape as
++			// an ordinary non-promote completion. Same-context details 1-4
++			// stay unclassified and fatal, matching i915's
++			// GEM_BUG_ON(switch_detail) on the same path.
++			event.kind = Kind::ElementComplete;
  		}
  	}
  	return event;
-@@ -117,6 +131,29 @@ enum class Handler : uint8_t {
+@@ -117,6 +132,7 @@ enum class Handler : uint8_t {
  	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
  };
  
-+// Admission for dispatching a SameContextComplete event through the
-+// donor's IdleToActive entry, which toggles the active port and clears
-+// BOTH old-port slots:
-+// - the port index must be 0 or 1: the native handler computes 1-active
-+//   and 16-byte slot offsets from it, so any other value addresses
-+//   memory outside the two-port array;
-+// - a non-null second item is unfinished work the clear would silently
-+//   drop, so it stays fatal instead of dispatching;
-+// - a null first item leaves the completion without a subject;
-+// - the first item's context must be the context the event names, which
-+//   is the verifiable correspondence between the event and the element
-+//   being retired. An unreadable context chain classifies as a mismatch
-+//   (the caller passes an impossible id) and stays fatal.
-+enum class SameContextAdmit : uint8_t { Dispatch, InvalidPort, PendingSecondItem, NoSubject, ContextMismatch };
-+inline SameContextAdmit sameContextAdmit(uint32_t active, const void *second,
-+ const void *first, uint32_t subjectContext, uint32_t eventContext) {
-+	if (active > 1) return SameContextAdmit::InvalidPort;
-+	if (second) return SameContextAdmit::PendingSecondItem;
-+	if (!first) return SameContextAdmit::NoSubject;
-+	if (subjectContext != eventContext) return SameContextAdmit::ContextMismatch;
-+	return SameContextAdmit::Dispatch;
-+}
 +
  // The native handlers retain detail4 in their dependency wait queue and skip
  // queue-capacity retirement. Only qualify signal mode; polling switches and
  // other unfinished causes require separate evidence. The caller also checks
-@@ -128,7 +165,10 @@ inline bool nativeSemaphoreWait(const Event &event) {
- 
- inline Handler handlerFor(const Event &event) {
- 	switch (event.kind) {
--		case Kind::IdleToActive: return Handler::IdleToActive;
-+		case Kind::IdleToActive:
-+		// Native BSF(0) lands on table[0] for same-context completions; its
-+		// port toggle/old-slot clear is the completion advance.
-+		case Kind::SameContextComplete: return Handler::IdleToActive;
- 		case Kind::NewQueueComplete: case Kind::NewQueueWait:
- 		case Kind::NewQueuePreempt: case Kind::LiteRestore: return Handler::NewQueue;
- 		case Kind::ElementComplete: return Handler::ElementSwitch;
-diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
-index 8f0827a..396a3c6 100644
---- a/WhateverXe/kern_xe.cpp
-+++ b/WhateverXe/kern_xe.cpp
-@@ -16087,6 +16087,35 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
-    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
-    default: return false;
-   }
-+  if(handler==0 && event.kind==TGLCSB::Kind::SameContextComplete) {
-+   // The donor's IdleToActive entry computes 1-active and slot offsets
-+   // from the port index, clears both old-port slots and only then
-+   // promotes. Admit the dispatch only when the retired element provably
-+   // matches the event; every other combination stays r113-fatal with a
-+   // distinct reason. An unreadable item->context chain reports an
-+   // impossible subject id and classifies as a mismatch.
-+   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
-+   const void *second=nullptr,*first=nullptr;
-+   uint32_t subject=UINT32_MAX;
-+   if(active<=1) {
-+    first=*reinterpret_cast<void *const *>(io.streamer+0x30+active*16);
-+    second=*reinterpret_cast<void *const *>(io.streamer+0x38+active*16);
-+    if(first) {
-+     const auto context=*reinterpret_cast<uint8_t *const *>(first);
-+     if(context) memcpy(&subject,context+0x7c,4);
-+    }
-+   }
-+   const auto admit=TGLCSB::sameContextAdmit(active,second,first,subject,event.to.id);
-+   if(admit!=TGLCSB::SameContextAdmit::Dispatch) {
-+    const char *reason=
-+     admit==TGLCSB::SameContextAdmit::InvalidPort?"SameContextComplete-invalid-port":
-+     admit==TGLCSB::SameContextAdmit::PendingSecondItem?"SameContextComplete-pending-second-item":
-+     admit==TGLCSB::SameContextAdmit::NoSubject?"SameContextComplete-no-subject":
-+     "SameContextComplete-context-mismatch";
-+    const uint32_t words[] {entry.flags,entry.identity,active,subject};
-+    tglHostCSBFatal(reason,words);
-+   }
-+  }
-   // Original validators still run inside handlers. No manufactured legacy
-   // flags, forced bank promotion, or pretend completion for unsupported waits.
-   if (TGLCSB::nativeSemaphoreWait(event) &&
 diff --git a/tests/tgl_csb.cpp b/tests/tgl_csb.cpp
-index a8cf54a..a1f53fd 100644
+index a8cf54a..2418b60 100644
 --- a/tests/tgl_csb.cpp
 +++ b/tests/tgl_csb.cpp
-@@ -100,8 +100,25 @@ static void eventTests() {
+@@ -100,8 +100,26 @@ static void eventTests() {
  	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
  	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
  	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
@@ -133,17 +51,18 @@ index a8cf54a..a1f53fd 100644
 -	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
 +	// Captured r82 event3 and the 2026-11-24 panic raw share one class:
 +	// same context, equal counters, no new queue, detail 0. i915 treats this
-+	// as a non-promote completion and the donor dispatches BSF(0) to
-+	// csbProcessIdleToActive, so it is now classified instead of fatal.
-+	assert(classify(0x0001000000010000ULL).kind == Kind::SameContextComplete);
++	// as a non-promote completion; the donor's csbProcessElementSwitch is the
++	// exactly-once retirement path for the active group's first item, so it
++	// is now classified as ElementComplete instead of fatal.
++	assert(classify(0x0001000000010000ULL).kind == Kind::ElementComplete);
 +	// The panic raw itself: context 10, equal counters, detail 0.
-+	assert(classify(0x0005000000050000ULL).kind == Kind::SameContextComplete);
++	assert(classify(0x0005000000050000ULL).kind == Kind::ElementComplete);
 +	// r103's all-zero entry stays fatal; the completion path must not
 +	// legalize a cleared slot.
 +	assert(classify(0).kind == Kind::Invalid);
 +	{
 +		const auto event = classify(0x0005000000050000ULL);
-+		assert(handlerFor(event) == Handler::IdleToActive);
++		assert(handlerFor(event) == Handler::ElementSwitch);
 +		const auto entry = legacyEntry(event);
 +		assert(entry.flags == 0x8010); // bit4 complete | bit15 same submission
 +	}
@@ -153,37 +72,12 @@ index a8cf54a..a1f53fd 100644
  	for (unsigned detail = 6; detail <= 15; ++detail) {
  		check(1, 2, false, detail, Kind::Invalid);
  		check(1, idle, true, detail, Kind::Invalid);
-@@ -109,6 +126,24 @@ static void eventTests() {
- 	check(idle, 1, false, 0, Kind::Invalid);
- 	check(1, 2, false, 5, Kind::Invalid);
- 	assert(classify(Sentinel).kind == Kind::Invalid);
-+	// Dispatch admission: every failure mode keeps the r113 contract fatal.
-+	// Invalid port indices are refused before any slot address is used
-+	// (the native handler computes 1-active and offsets from it).
-+	{
-+		const void *some=reinterpret_cast<const void *>(1);
-+		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-+		assert(sameContextAdmit(1,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-+		for(uint32_t active: {2U,3U,0xFFFFFFFFU})
-+			assert(sameContextAdmit(active,nullptr,some,10,10)==SameContextAdmit::InvalidPort);
-+		assert(sameContextAdmit(0,some,some,10,10)==SameContextAdmit::PendingSecondItem);
-+		assert(sameContextAdmit(1,some,nullptr,10,10)==SameContextAdmit::PendingSecondItem);
-+		assert(sameContextAdmit(0,nullptr,nullptr,10,10)==SameContextAdmit::NoSubject);
-+		// Subject must be the context the event names; an unreadable chain
-+		// (impossible id) classifies as a mismatch and stays fatal.
-+		assert(sameContextAdmit(0,nullptr,some,11,10)==SameContextAdmit::ContextMismatch);
-+		assert(sameContextAdmit(0,nullptr,some,UINT32_MAX,10)==SameContextAdmit::ContextMismatch);
-+		assert(sameContextAdmit(0,nullptr,some,10,10)==SameContextAdmit::Dispatch);
-+	}
- 	// Payload metadata survives classification, even when a handler ignores it.
- 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
- 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);
-@@ -137,14 +172,14 @@ int main(int argc, char **argv) {
+@@ -137,14 +155,14 @@ int main(int argc, char **argv) {
  	}
  	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
  	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
 -	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::Invalid);
-+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::IdleToActive);
++	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::ElementSwitch);
  	for (unsigned detail = 1; detail <= 4; ++detail) {
  		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
  			== Handler::IncompleteElementSwitch);
@@ -196,7 +90,7 @@ index a8cf54a..a1f53fd 100644
  	{
  		State state; IO io; fresh(state, io); io.tail = 4;
  		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
-@@ -155,10 +190,10 @@ int main(int argc, char **argv) {
+@@ -155,10 +173,10 @@ int main(int argc, char **argv) {
  			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
  			++accepted; return true;
  		};
@@ -211,7 +105,7 @@ index a8cf54a..a1f53fd 100644
  	}
  	// Independent expected modular order for every valid head/tail combination.
  	for (unsigned head = 0; head < 12; ++head) {
-@@ -253,5 +288,5 @@ int main(int argc, char **argv) {
+@@ -253,5 +271,5 @@ int main(int argc, char **argv) {
  		State state; IO io; Consumer accept {io};
  		assert(drain(state, io, accept) == Error::NotInitialized && io.tailReads == 0);
  	}
