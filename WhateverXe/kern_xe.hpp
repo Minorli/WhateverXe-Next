@@ -629,6 +629,7 @@ private:
 	mach_vm_address_t orgTGLGMBus {};
 	mach_vm_address_t orgTGLRegisterRead {}, tglGMBusFunction {};
 	static uint32_t wrapTGLRegisterRead(void *access, unsigned long reg);
+	static uint64_t wrapTGLCDClockProbeRepair(void *controller);
 	static uint32_t wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *request);
 	bool tglTopologyReady {false};
 	bool tglTrainingLeaseRequested {false}, tglTrainingLeaseReady {false};

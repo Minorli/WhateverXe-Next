@@ -9,6 +9,10 @@ alignas(16) uint8_t channel[0x180],affected[0x180],ring[0x100],context[0xD0];
 alignas(16) uint8_t owner[0x1300],otherOwner[0x1300],scheduler[0x200],otherScheduler[0x200];
 alignas(16) uint8_t events[0x10],otherEvents[0x10],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
 uint32_t tglRecoveryCalls {},tglRecoveryReturns {};
+// Production globals referenced by the wrapper after a successful reset
+// (#163 register restore): declared here so the extracted body keeps
+// compiling against the same entry-to-consumer contract.
+bool tglResetRestoreEnabled;uint32_t tglResetRestorePending;
 uint64_t tglRecoveryRecords[16][16] {},ticks {};
 unsigned resets,resumes,stage;bool nativeOK,replaceScheduler,replaceOwner,timeout,expectStamp;
 uint32_t initialFailures;

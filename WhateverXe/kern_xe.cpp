@@ -103,6 +103,9 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_csb.hpp"
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
+#include "kern_tgl_noccs.hpp"
+#include "kern_tgl_reset_restore.hpp"
+#include "kern_tgl_cdclk_repair.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -162,6 +165,21 @@ static bool tglSameTailRestoreEnabled;
 // pre-STOP value/ACK/valid. Sequential receipt, not an atomic GPU snapshot.
 static uint64_t tglGSYNCState[16] {1},tglGSYNCFailure[16] {};
 static bool tglGSYNCSerialize(void *,void *,OSSerialize *);
+// Startup-only register restore after a render reset (PRM Vol14, #163).
+// schema(1), passes, writes, verified, failed, declined, goldens,
+// last whitelist mask, last rcu, last gsync, last lncf mask, reserved.
+static bool tglResetRestoreRequested,tglResetRestoreEnabled;
+static TGLResetRestore::Snapshot tglResetGolden {};
+static uint32_t tglResetRestorePending;
+static uint32_t tglResetRestoreCounters[12] {1};
+static bool tglResetRestoreSerialize(void *,void *,OSSerialize *);
+// CDCLK repair (downstream-equivalent wiring for the 26.7.3 framebuffer).
+// schema, probes, repairs, declined, last select, last pll, last known,
+// last post-repair select.
+static bool tglCDClockSanitizeRequested,tglCDClockSanitizeReady;
+static uintptr_t tglCDClockProbeOriginal {},tglCDClockDisableOriginal {},tglCDClockSetOriginal {};
+static uint32_t tglCDClockSanitizeCounters[8] {1};
+static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *);
 static bool tglRPCSPowerReady;
 static uint32_t tglRPCSPowerWriter;
 static TGLRPCS::State tglRPCSPowerState{},tglRPCSPowerFailure{};
@@ -368,6 +386,8 @@ void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	if(result.resetOK && tglResetRestoreEnabled)
+		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
@@ -3073,12 +3093,21 @@ static bool tglAlderLakeNContextPublishSerialize(void *,void *,OSSerialize *seri
 // Both native banks retain their work items while the serialized streamer runs.
 // memcpy handles the donor's unaligned descriptor member at context+0x89.
 void tglHostBanks(uint8_t *streamer,uint64_t *q) {
+ // History receipts only. Read the four slot chains through nofault and
+ // check every hop: a non-null but unreadable item/context must record
+ // "unavailable" (id UINT64_MAX, identity 0), never fault ahead of the
+ // CSB admission guards that report a dedicated reason.
  memcpy(q,streamer+0x30,32);
  for (unsigned i=0;i<4;++i) {
   q[4+i]=UINT64_MAX;q[8+i]=0;
-  auto item=reinterpret_cast<uint8_t *>(q[i]);
-  auto ctx=item ? *reinterpret_cast<uint8_t **>(item) : nullptr;
-  if (ctx) {q[4+i]=*reinterpret_cast<uint32_t *>(ctx+0x7C);memcpy(q+8+i,ctx+0x89,8);}
+  const auto item=q[i];
+  uint64_t ctx=0,identity=0;uint32_t id=UINT32_MAX;
+  if(!item || !tglVM.nofault || (item>>47)!=0x1FFFF) continue;
+  if(tglVM.nofault(item,reinterpret_cast<uint64_t>(&ctx),8)!=8 || !ctx ||
+     (ctx>>47)!=0x1FFFF) continue;
+  if(tglVM.nofault(ctx+0x7c,reinterpret_cast<uint64_t>(&id),4)!=4) continue;
+  if(tglVM.nofault(ctx+0x89,reinterpret_cast<uint64_t>(&identity),8)!=8) continue;
+  q[4+i]=id;memcpy(q+8+i,&identity,8);
  }
 }
 
@@ -12014,6 +12043,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
   patcher.clearError();return ready;
  }
+ // Gen12 LP PRM Vol14 "SVSM: Dual Context - Invalidate hang": keep RCS and
+ // CCS from running in parallel. Opt-in -wex-noccs renames the personality
+ // key so populateAccelConfig reads its own default 0; the donor then logs
+ // "Multi-Context (Compute Command Streamer) Disabled!" and compute runs on
+ // the RCS, as on Linux i915. Upstream #163 validated this rename on the
+ // same 26.7.3 donor, where the key occurs exactly once in __cstring.
+ const bool noccsRequested=checkKernelArgument("-wex-noccs");
+ bool noccsOK=!noccsRequested;
+ if(noccsRequested) {
+  const auto noccsAt=TGLNoCCS::site(reinterpret_cast<void *>(address),size);
+  auto noccsSite=reinterpret_cast<uint8_t *>(address+noccsAt);
+  if(noccsAt<size) {
+   KernelPatcher::LookupPatch noccsPatch {currentGraphics,
+    reinterpret_cast<const uint8_t *>(TGLNoCCS::Key),
+    reinterpret_cast<const uint8_t *>(TGLNoCCS::Replacement),
+    TGLNoCCS::Length,1};
+   patcher.applyLookupPatch(&noccsPatch,noccsSite,TGLNoCCS::Length+1);
+   noccsOK=!memcmp(noccsSite,TGLNoCCS::Replacement,TGLNoCCS::Length);
+  }
+  patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLCCSMultiContextDisableReady",noccsOK);
+ }
  if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
     const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
     const auto target=patcher.solveSymbol(index,symbol,address,size);
@@ -13023,6 +13074,12 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			tglResetRestoreRequested=checkKernelArgument("-wex-reset-restore");
+			tglResetRestoreEnabled=tglResetRestoreRequested && recoveryRequested && recoveryOK;
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLResetRestoreReady",tglResetRestoreEnabled);
+			if(tglResetRestoreEnabled) if(auto live=OSSerializer::forTarget(nullptr,tglResetRestoreSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetRestoreLive",live);live->release();
+			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -14334,6 +14391,49 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     uint64_t contractRecord[]={1,contract.required,contract.available,contract.missing()};
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayStartupContract",contractRecord,sizeof(contractRecord));
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSDisplayHooksReady",adlsDisplayHooksReady);
+   }
+   // CDCLK repair: the validated downstream wiring for this exact
+   // framebuffer. Resolve the controller's own probe/disable/set entries and
+   // route the probe so the EFI-left clock state is repaired before the
+   // driver's own clock path reads it. Nothing runs unless every exact
+   // anchor matches and the existing register-read route is installed.
+   {
+    tglCDClockSanitizeRequested=checkKernelArgument("-wex-cdclk-sanitize");
+    bool cdclkReady=!tglCDClockSanitizeRequested;
+    if(tglCDClockSanitizeRequested) {
+     const auto probe=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",address,size);
+     const auto disable=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController14disableCDClockEv",address,size);
+     const auto set=patcher.solveSymbol<mach_vm_address_t>(index,
+      "__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy",address,size);
+     static const uint8_t probeEntry[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x48,0xFF,0x05,
+      0xD2,0x8C,0x07,0x00,0x48,0x8B,0xBF,0x40,0x0C,0x00,0x00,0xBE};
+     static const uint8_t disableEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xFE,0x48,0xFF,
+      0x05,0xCB,0x8D,0x07,0x00,0xBE,0x07,0x00};
+     static const uint8_t setEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+      0x53,0x50,0x49,0x89,0xF6,0x49,0x89,0xFD};
+     cdclkReady=callbackXE->orgTGLRegisterRead && size>0x6C516+sizeof(probeEntry) &&
+      probe==address+0x6C516 && disable==address+0x6C3BC && set==address+0x6BDA0 &&
+      !memcmp(reinterpret_cast<void *>(probe),probeEntry,sizeof(probeEntry)) &&
+      !memcmp(reinterpret_cast<void *>(disable),disableEntry,sizeof(disableEntry)) &&
+      !memcmp(reinterpret_cast<void *>(set),setEntry,sizeof(setEntry));
+     patcher.clearError();
+     if(cdclkReady) {
+      tglCDClockDisableOriginal=disable;tglCDClockSetOriginal=set;
+      KernelPatcher::RouteRequest route(
+       "__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",
+       wrapTGLCDClockProbeRepair,tglCDClockProbeOriginal);
+      cdclkReady=patcher.routeMultiple(index,&route,1,address,size);
+      patcher.clearError();
+     }
+    }
+    tglCDClockSanitizeReady=cdclkReady;
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeReady",cdclkReady);
+    if(tglCDClockSanitizeRequested && cdclkReady)
+     if(auto live=OSSerializer::forTarget(nullptr,tglCDClockSanitizeSerialize)) {
+      IORegistryEntry::getRegistryRoot()->setProperty("TGLCDClockSanitizeLive",live);live->release();
+     }
    }
    tglRecordStartOrder(1,nullptr);
 			return true;
@@ -16259,10 +16359,41 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    // donor's validator had checked only the FIRST item. Keep this fatal but
    // preserve the already captured notification/bank history before calling
    // a handler whose two-item precondition is not met. Do not skip/retire it.
+   // Distinct reasons: only entry[0]/entry[1] reach the panic text.
    const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
-   if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
+   if (active>1) {
+    const uint32_t words[] {entry.flags,entry.identity};
+    tglHostCSBFatal("ElementSwitch-invalid-active-port",words);
+   }
+   if (!*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
     const uint32_t words[] {entry.flags,entry.identity};
     tglHostCSBFatal("ElementSwitch-second-item-null",words);
+   }
+   if(event.away==event.to) {
+    // Same-context completion: the second item is promoted into the active
+    // slot and the validator checked only the first item. Verify the
+    // promoted item's context with nofault reads that each check success;
+    // an unreadable chain is a controlled fatal. Skip when the first slot
+    // is empty so the native validator's own cold.1 precedence is kept.
+    const auto first=*reinterpret_cast<void *const *>(io.streamer+0x30+active*16);
+    if(first && tglVM.nofault) {
+     const auto item=*reinterpret_cast<uintptr_t *>(io.streamer+0x38+active*16);
+     uint64_t context=0;uint32_t promoted=UINT32_MAX;bool readsOk=false;
+     if((item>>47)==0x1FFFF && tglVM.nofault(item,reinterpret_cast<uint64_t>(&context),8)==8 &&
+        (context>>47)==0x1FFFF && tglVM.nofault(context+0x7c,reinterpret_cast<uint64_t>(&promoted),4)==4)
+      readsOk=true;
+     const auto state=TGLCSB::promotedItemState(true,readsOk,promoted,event.to.id);
+     if(state==TGLCSB::PromotedItem::Mismatch) {
+      const uint32_t words[] {entry.flags,entry.identity};
+      tglHostCSBFatal("SameContextComplete-promoted-context-mismatch",words);
+     } else if(state==TGLCSB::PromotedItem::Unreadable) {
+      const uint32_t words[] {entry.flags,entry.identity};
+      tglHostCSBFatal("SameContextComplete-promoted-context-unreadable",words);
+     }
+    } else if(first && !tglVM.nofault) {
+     const uint32_t words[] {entry.flags,entry.identity};
+     tglHostCSBFatal("SameContextComplete-promoted-context-unreadable",words);
+    }
    }
   }
   tglCSBMethods[handler](streamer,&entry);
@@ -16902,6 +17033,16 @@ static bool tglGSYNCSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+static bool tglResetRestoreSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[12];for(unsigned i=0;i<12;++i)q[i]=__atomic_load_n(tglResetRestoreCounters+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool tglCDClockSanitizeSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[8];for(unsigned i=0;i<8;++i)q[i]=__atomic_load_n(tglCDClockSanitizeCounters+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
  TGLRPCS::State copy;
  if(__atomic_load_n(&tglHangPreStopState,__ATOMIC_ACQUIRE)==2)copy=tglRPCSPowerFailure;
@@ -16966,6 +17107,45 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
      __atomic_store_n(tglGSYNCState+7,r.after,__ATOMIC_RELAXED);
      __atomic_store_n(tglGSYNCState+10,n,__ATOMIC_RELAXED);
      __atomic_store_n(tglGSYNCState+12,1ULL,__ATOMIC_RELEASE);
+    }
+   }
+  }
+  // Startup-only register restore (#163): a golden snapshot of the clean boot
+  // is captured on the first qualified RCS submission and re-applied once
+  // after each successful reset, inside this existing forcewake bracket.
+  // Reads and writes stay on the same base as the GSYNC observation above.
+  if(tglResetRestoreEnabled && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
+   if(auto base=tglHostBase()) {
+    auto rr=[&](uint32_t reg)->uint32_t {return *reinterpret_cast<volatile uint32_t *>(base+reg);};
+    auto rw=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
+    if(!tglResetGolden.valid && n==0 && tglHost.startingOwner==renderWakeOwner &&
+       !__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE)) {
+     uint32_t whitelist[TGLResetRestore::WhitelistCount],lncf[TGLResetRestore::LncfCount];
+     for(unsigned i=0;i<TGLResetRestore::WhitelistCount;++i)whitelist[i]=rr(TGLResetRestore::WhitelistReg[i]);
+     for(unsigned i=0;i<TGLResetRestore::LncfCount;++i)lncf[i]=rr(TGLResetRestore::LncfFirst+i);
+     if(TGLResetRestore::sample(whitelist,rr(TGLResetRestore::RcuModeReg),rr(TGLResetRestore::GsyncReg),lncf,tglResetGolden)) {
+      __atomic_fetch_add(&tglResetRestoreCounters[6],1U,__ATOMIC_RELAXED);
+      if(auto data=OSData::withBytes(&tglResetGolden,sizeof(tglResetGolden))) {
+       IORegistryEntry::getRegistryRoot()->setProperty("TGLResetGolden",data);data->release();
+      }
+     }
+    }
+    if(__atomic_exchange_n(&tglResetRestorePending,0U,__ATOMIC_ACQ_REL)) {
+     if(TGLResetRestore::passWanted(true,tglResetGolden.valid,1)) {
+      const auto r=TGLResetRestore::restore(tglResetGolden,rr,rw);
+      __atomic_fetch_add(&tglResetRestoreCounters[1],1U,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[2],r.written,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[3],r.verified,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&tglResetRestoreCounters[4],r.failed,__ATOMIC_RELAXED);
+      if(r.declined)__atomic_fetch_add(&tglResetRestoreCounters[5],1U,__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[7],r.plan.whitelistMask,__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[8],unsigned(r.plan.rcu),__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[9],unsigned(r.plan.gsync),__ATOMIC_RELAXED);
+      __atomic_store_n(&tglResetRestoreCounters[10],r.plan.lncfMask,__ATOMIC_RELAXED);
+     } else {
+      // Pending with no clean-boot snapshot: never write from a post-reset view.
+      __atomic_fetch_add(&tglResetRestoreCounters[5],1U,__ATOMIC_RELAXED);
+     }
     }
    }
   }
@@ -20692,6 +20872,39 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		}
 		break;
 	}
+}
+
+uint64_t XE::wrapTGLCDClockProbeRepair(void *controller) {
+ // Repair the EFI-left CDCLK state before the native probe reads it: the
+ // controller's own disable/set entries re-latch from the running DPLL.
+ // Same guards as the validated downstream build; never write on a failed read.
+ uint32_t select=TGLCDClockRepair::ReadFailed,pll=TGLCDClockRepair::ReadFailed;
+ uint32_t post=TGLCDClockRepair::ReadFailed;
+ if(controller && callbackXE->orgTGLRegisterRead) {
+  auto device=*reinterpret_cast<void **>(static_cast<uint8_t *>(controller)+0xC40);
+  if(device) {
+   auto rd=FunctionCast(wrapTGLRegisterRead,callbackXE->orgTGLRegisterRead);
+   select=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
+   pll=rd(device,TGLCDClockRepair::Dpll)>>TGLCDClockRepair::DpllShift;
+   if(select!=TGLCDClockRepair::ReadFailed)__atomic_fetch_add(&tglCDClockSanitizeCounters[1],1U,__ATOMIC_RELAXED);
+   const auto decision=TGLCDClockRepair::decide(select,pll);
+   if(decision.repair && tglCDClockDisableOriginal && tglCDClockSetOriginal) {
+    reinterpret_cast<void (*)(void *)>(tglCDClockDisableOriginal)(controller);
+    reinterpret_cast<void (*)(void *,uint64_t)>(tglCDClockSetOriginal)(controller,decision.hz);
+    post=rd(device,TGLCDClockRepair::Control)&TGLCDClockRepair::ControlMask;
+    __atomic_fetch_add(&tglCDClockSanitizeCounters[2],1U,__ATOMIC_RELAXED);
+   } else if(select==TGLCDClockRepair::ReadFailed || (decision.repair==false && !TGLCDClockRepair::accepted(select))) {
+    __atomic_fetch_add(&tglCDClockSanitizeCounters[3],1U,__ATOMIC_RELAXED);
+   }
+   const auto record=TGLCDClockRepair::record(select,pll,decision.repair,post);
+   __atomic_store_n(&tglCDClockSanitizeCounters[4],record.select,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[5],record.pll,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[6],record.known,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCDClockSanitizeCounters[7],record.post,__ATOMIC_RELAXED);
+  }
+ }
+ if(!tglCDClockProbeOriginal)return 0;
+ return reinterpret_cast<uint64_t (*)(void *)>(tglCDClockProbeOriginal)(controller);
 }
 
 void XE::wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t value) {

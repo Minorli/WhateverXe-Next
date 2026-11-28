@@ -60,6 +60,10 @@ inline Event classify(uint64_t raw) {
 		(lo & 1) != 0, (lo & 4) != 0, Kind::Invalid};
 	if (raw == Sentinel)
 		return event;
+	if (!raw)
+		// r103: an all-zero entry is a cleared slot, not a context-0
+		// completion; it stays unclassified and fatal.
+		return event;
 	if (event.newQueue) {
 		if (event.away.idle()) {
 			// PRM3 switch detail is X; no active context can be retired.
@@ -81,6 +85,17 @@ inline Event classify(uint64_t raw) {
 		} else if (!(event.away == event.to)) {
 			if (!event.detail) event.kind = Kind::ElementComplete;
 			else if (event.detail <= 4) event.kind = Kind::ElementWait;
+		} else if (!event.detail) {
+			// Same-context (to == away, equal counters) completion. The
+			// donor's csbProcessElementSwitch is the native exactly-once
+			// retirement path for the active group's first item: it writes
+			// item+0x10 into the queue retirement cursor at
+			// scheduler[0xaa0 + index*8] + 0x4000, then promotes the second
+			// item within the same group. i915 likewise treats this shape as
+			// an ordinary non-promote completion. Same-context details 1-4
+			// stay unclassified and fatal, matching i915's
+			// GEM_BUG_ON(switch_detail) on the same path.
+			event.kind = Kind::ElementComplete;
 		}
 	}
 	return event;
@@ -117,6 +132,7 @@ enum class Handler : uint8_t {
 	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
 };
 
+
 // The native handlers retain detail4 in their dependency wait queue and skip
 // queue-capacity retirement. Only qualify signal mode; polling switches and
 // other unfinished causes require separate evidence. The caller also checks
@@ -146,6 +162,21 @@ inline Handler handlerFor(const Event &event) {
 		case Kind::Invalid: return Handler::Invalid;
 	}
 	return Handler::Invalid;
+}
+
+// The donor's ContextStatusBufferValidate (0x3C3E6) confirms only the first
+// item being retired. For a same-context completion (away == to) the second
+// item is promoted into the active slot, so it must also belong to the
+// context the event names; a normal away != to switch keeps the native
+// behavior unchanged. Both reads (the item's context pointer and
+// context+0x7c) must succeed; an unreadable chain is a controlled fatal,
+// never an uncontrolled access fault.
+enum class PromotedItem : uint8_t { Accept, Mismatch, Unreadable };
+inline PromotedItem promotedItemState(bool sameContext, bool readsOk,
+	uint32_t promotedContext, uint32_t eventContext) {
+	if (!sameContext) return PromotedItem::Accept;
+	if (!readsOk) return PromotedItem::Unreadable;
+	return promotedContext == eventContext ? PromotedItem::Accept : PromotedItem::Mismatch;
 }
 
 enum class Error : uint8_t { None, NotInitialized, InvalidPointer, Unavailable, Rejected };
