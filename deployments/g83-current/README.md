@@ -1,5 +1,7 @@
 # G83 当前部署基线（2026-11-16）
 
+11 月 28 日的 G83 驱动组合和实机验收见[本轮整合记录](../../docs/Integration-20261128.md)。下文保留此前版本的记录。
+
 这里保存本机活动EFI的脱敏config与完整文件指纹；完整EFI位于
 `Minorli/g83-11gen-hackintosh-tahoe-efi`，准确提交由`efi-manifest.json`的
 `full_EFI_commit`固定。与该提交中的`EFI/OC/config.plist`逐字节相同。

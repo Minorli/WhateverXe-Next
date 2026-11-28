@@ -1,5 +1,7 @@
 # WhateverXe-Next
 
+11 月 28 日的 G83 驱动组合和实机验收见[本轮整合记录](docs/Integration-20261128.md)。下文保留此前版本的记录。
+
 **Intel Xe graphics compatibility and stability research for macOS.**
 
 面向 Tiger Lake / Iris Xe 的独立维护项目，围绕命令缓冲生命周期、GPU 队列、

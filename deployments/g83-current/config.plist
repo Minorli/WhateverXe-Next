@@ -820,9 +820,45 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>WhateverXe.kext</string>
+				<string>AMFIAnchor.kext</string>
 				<key>Comment</key>
+				<string>AMFIAnchor (WhateverXe Graphics)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/AMFIAnchor</string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>20.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>AMFIAnchorInjector.kext</string>
+				<key>Comment</key>
+				<string>AMFIAnchorInjector (WhateverXe Graphics)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
 				<string></string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>20.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>WhateverXe-G83-086.kext</string>
+				<key>Comment</key>
+				<string>WhateverXe 0.8.6 G83 v7 integration</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -849,24 +885,6 @@
 				<string>25.99.99</string>
 				<key>MinKernel</key>
 				<string>25.0.0</string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
-				<string>AMFIPass.kext</string>
-				<key>Comment</key>
-				<string></string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/AMFIPass</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string></string>
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
@@ -964,9 +982,9 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>SimpleHDA.kext</string>
+				<string>SimpleHDA-102.kext</string>
 				<key>Comment</key>
-				<string>SimpleHDA v1.0.1 - Tahoe AppleHDA stack restore (laobamac), must follow AppleALC</string>
+				<string>SimpleHDA 1.0.2 G83 EFI 1.5.0</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1288,9 +1306,9 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>RealtekCardReader.kext</string>
+				<string>RealtekCardReader-098.kext</string>
 				<key>Comment</key>
-				<string></string>
+				<string>RealtekCardReader 0.9.8 G83 EFI 1.5.0</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1306,11 +1324,11 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>RealtekCardReaderFriend.kext</string>
+				<string>RealtekCardReaderFriend-105.kext</string>
 				<key>Comment</key>
-				<string></string>
+				<string>RealtekCardReaderFriend 1.0.5 G83 EFI 1.5.0</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/RealtekCardReaderFriend</string>
 				<key>MaxKernel</key>
@@ -1450,9 +1468,9 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>IntelMausi.kext</string>
+				<string>IntelMausi-108.kext</string>
 				<key>Comment</key>
-				<string>Intel Ethernet</string>
+				<string>IntelMausi 1.0.8 G83 EFI 1.5.0</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1475,10 +1493,10 @@
 				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/TGLDisplayProbe</string>
-				<key>MinKernel</key>
-				<string>25.0.0</string>
 				<key>MaxKernel</key>
 				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
@@ -1800,7 +1818,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>-allow3d -disablegfxfirmware -igfxdvmt -vi2c-force-polling alcid=11 alcdelay=1000 TSC_sync_margin=0 -wex-cdclk-sanitize -wex-blfix -wex-dcoff -wex-hdmi-clock600 -wex-hdmi-scdc-write -tgldmic -wex-tgl-va-fallback -wex-tgl-va-sites=1 -wex-tgl-fix-memory-leak -wex-edp-fix-training tgldmicpm=0 ig=0x20 -tglsync tglsyncmode=1</string>
+				<string>-allow3d -disablegfxfirmware -igfxdvmt -vi2c-force-polling alcid=11 alcdelay=1000 TSC_sync_margin=0 -wex-cdclk-sanitize -wex-blfix -wex-dcoff -wex-hdmi-clock600 -wex-hdmi-scdc-write -tgldmic -wex-tgl-va-fallback -wex-tgl-va-sites=1 -wex-tgl-fix-memory-leak -wex-edp-fix-training tgldmicpm=0 ig=0x20 -tglsync tglsyncmode=1 -wex-noccs -wex-reset-restore</string>
 				<key>csr-active-config</key>
 				<data>
 				AwgAAA==
