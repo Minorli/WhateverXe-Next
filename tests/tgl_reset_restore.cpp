@@ -7,23 +7,26 @@ struct Fake {
  std::map<uint32_t,uint32_t> mem;
  bool dropWrites=false,onesReads=false;
  uint32_t read(uint32_t reg) const {
+  assert((reg & 3U)==0);
   if(onesReads)return ReadFailed;
   auto it=mem.find(reg);return it==mem.end()?0:it->second;
  }
  void write(uint32_t reg,uint32_t value) {
+  assert((reg & 3U)==0);
   if(!dropWrites)mem[reg]=value;
  }
  void setGoldenShape(uint32_t seed) {
   for(unsigned i=0;i<WhitelistCount;++i)mem[WhitelistReg[i]]=seed+i;
   mem[RcuModeReg]=RcuInit|(seed&1);
   mem[GsyncReg]=(seed&1)?4:0; // only the documented Disable bit may be set
-  for(unsigned i=0;i<LncfCount;++i)mem[LncfFirst+i]=seed*7+i;
+  for(unsigned i=0;i<LncfCount;++i)mem[0xB020+4*i]=seed*7+i;
  }
 };
 Snapshot goldenFrom(Fake &f) {
  uint32_t w[WhitelistCount],l[LncfCount];
  for(unsigned i=0;i<WhitelistCount;++i)w[i]=f.read(WhitelistReg[i]);
- for(unsigned i=0;i<LncfCount;++i)l[i]=f.read(LncfFirst+i);
+ auto read=[&](uint32_t addr){return f.read(addr);};
+ readLncf(read,l);
  Snapshot s{};
  sample(w,f.read(RcuModeReg),f.read(GsyncReg),l,s);
  return s;
@@ -35,7 +38,7 @@ int main() {
   if(bad<WhitelistCount)f.mem[WhitelistReg[bad]]=ReadFailed;
   else if(bad==WhitelistCount)f.mem[RcuModeReg]=ReadFailed;
   else if(bad==WhitelistCount+1)f.mem[GsyncReg]=ReadFailed;
-  else f.mem[LncfFirst+bad-WhitelistCount-2]=ReadFailed;
+  else f.mem[0xB020+4*(bad-WhitelistCount-2)]=ReadFailed;
   Snapshot s=goldenFrom(f);
   assert(!s.valid);
  }
@@ -60,7 +63,7 @@ int main() {
   for(unsigned i=0;i<WhitelistCount;++i)f.mem[WhitelistReg[i]]=0xE000;
   f.mem[RcuModeReg]=RcuInit; // bit0 cleared by the reset
   f.mem[GsyncReg]=0;
-  for(unsigned i=0;i<LncfCount;++i)f.mem[LncfFirst+i]=0;
+  for(unsigned i=0;i<LncfCount;++i)f.mem[0xB020+4*i]=0;
   auto r=restore(golden,[&](uint32_t g){return f.read(g);},[&](uint32_t g,uint32_t v){f.write(g,v);});
   assert(!r.declined && r.failed==0);
   assert(r.plan.whitelistMask==(1U<<WhitelistCount)-1);
@@ -72,6 +75,25 @@ int main() {
   auto again=restore(golden,[&](uint32_t g){return f.read(g);},[&](uint32_t g,uint32_t v){f.write(g,v);});
   assert(again.plan.writes()==0 && again.written==0);
  }
+ // Gen12 LNCFCMOCS31 is the last dword before GSYNC. Exercise the real
+ // startup reader, differential restore and readback against independent offsets.
+ {
+  Fake f;f.setGoldenShape(3);
+  const auto golden=goldenFrom(f);
+  f.mem[0xB024]=0;f.mem[0xB09C]=0;
+  unsigned writes=0;
+  const auto result=restore(golden,[&](uint32_t g){return f.read(g);},
+   [&](uint32_t g,uint32_t v){
+    assert((g==0xB024 && v==22) || (g==0xB09C && v==52));
+    ++writes;f.write(g,v);
+   });
+  assert(writes==2 && result.verified==2 && result.plan.lncfMask==0x80000002U);
+  assert(f.read(0xB0A0)==4);
+  f.mem[0xB024]=0;f.mem[0xB09C]=ReadFailed;
+  const auto refused=restore(golden,[&](uint32_t g){return f.read(g);},
+   [](uint32_t,uint32_t){assert(false && "must reject before the first write");});
+  assert(refused.declined && refused.written==0);
+ }
  // A write that does not stick is counted as failed, not verified.
  {
   Fake f;f.setGoldenShape(9);Snapshot golden=goldenFrom(f);
@@ -82,7 +104,7 @@ int main() {
  // A failed read declines before writing anything.
  {
   Fake f;f.setGoldenShape(9);Snapshot golden=goldenFrom(f);
-  f.mem[LncfFirst+7]=0;f.onesReads=true;
+  f.mem[0xB03C]=0;f.onesReads=true;
   auto r=restore(golden,[&](uint32_t g){return f.read(g);},[&](uint32_t g,uint32_t v){f.write(g,v);});
   assert(r.declined && r.written==0);
  }

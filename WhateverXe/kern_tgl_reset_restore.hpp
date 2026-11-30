@@ -23,7 +23,13 @@ constexpr uint32_t WhitelistReg[WhitelistCount] {0x24D0,0x24D4,0x24D8,0x24DC,0x2
  0x24F0,0x24F4,0x24F8,0x24FC};
 constexpr uint32_t RcuModeReg=0x14800; // bit0 selects the CCS (startup-only)
 constexpr uint32_t GsyncReg=0xB0A0;    // colored GSYNC (startup-only)
-constexpr uint32_t LncfFirst=0xB020, LncfCount=32; // LNCFCMOCS0..31
+constexpr uint32_t LncfCount=32;
+// Byte-addressed MMIO, one 32-bit register per index (i915 GEN9_LNCFCMOCS).
+constexpr uint32_t lncfReg(unsigned i) { return 0xB020U + 4U*i; }
+template<class Read>
+inline void readLncf(Read &read, uint32_t (&values)[LncfCount]) {
+ for(unsigned i=0;i<LncfCount;++i)values[i]=read(lncfReg(i));
+}
 constexpr uint32_t RcuInit=0x10000;    // initModeRegisters' masked RCU_MODE value
 constexpr uint32_t GsyncReserved=0xFF800001;
 constexpr uint32_t ReadFailed=0xFFFFFFFF;
@@ -31,7 +37,7 @@ struct Snapshot {
  uint32_t whitelist[WhitelistCount],rcu,gsync,lncf[LncfCount];
  bool valid;
 };
-// w[n]=WhitelistReg[n], rcu=RcuModeReg, gsync=GsyncReg, lncf[n]=LncfFirst+n.
+// w[n]=WhitelistReg[n], rcu=RcuModeReg, gsync=GsyncReg, lncf[n]=lncfReg(n).
 inline bool sample(const uint32_t *whitelist,uint32_t rcu,uint32_t gsync,
  const uint32_t *lncf,Snapshot &out) {
  out.valid=false;
@@ -50,7 +56,7 @@ inline bool sample(const uint32_t *whitelist,uint32_t rcu,uint32_t gsync,
 struct Plan {
  uint32_t whitelistMask; // bit n selects WhitelistReg[n]
  bool rcu,gsync;
- uint32_t lncfMask;      // bit n selects LncfFirst+n
+ uint32_t lncfMask;      // bit n selects lncfReg(n)
  uint32_t writes() const {return __builtin_popcount(whitelistMask)+unsigned(rcu)+
   unsigned(gsync)+__builtin_popcount(lncfMask);}
 };
@@ -84,7 +90,7 @@ Result restore(const Snapshot &golden,Read read,Write write) {
  uint32_t whitelist[WhitelistCount],lncf[LncfCount];
  for(unsigned i=0;i<WhitelistCount;++i)whitelist[i]=read(WhitelistReg[i]);
  const uint32_t rcu=read(RcuModeReg),gsync=read(GsyncReg);
- for(unsigned i=0;i<LncfCount;++i)lncf[i]=read(LncfFirst+i);
+ readLncf(read, lncf);
  for(unsigned i=0;i<WhitelistCount;++i)if(whitelist[i]==ReadFailed){r.declined=true;return r;}
  if(rcu==ReadFailed || gsync==ReadFailed){r.declined=true;return r;}
  for(unsigned i=0;i<LncfCount;++i)if(lncf[i]==ReadFailed){r.declined=true;return r;}
@@ -103,8 +109,8 @@ Result restore(const Snapshot &golden,Read read,Write write) {
   if(read(GsyncReg)==golden.gsync)++r.verified;else ++r.failed;
  }
  for(unsigned i=0;i<LncfCount;++i)if(r.plan.lncfMask&(1U<<i)) {
-  ++r.written;write(LncfFirst+i,golden.lncf[i]);
-  if(read(LncfFirst+i)==golden.lncf[i])++r.verified;else ++r.failed;
+  ++r.written;write(lncfReg(i),golden.lncf[i]);
+  if(read(lncfReg(i))==golden.lncf[i])++r.verified;else ++r.failed;
  }
  return r;
 }
