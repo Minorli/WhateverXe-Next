@@ -206,10 +206,10 @@
     "OC/Tools/OpenShell.efi": "15c3b2a0cffecf8865525daa1b590d2605a6c8e093f93019608e750d37db3791",
     "OC/config.plist": "148830213c46affd52337cf2244b4b63c59ac91ed6d5ccbb7d1177e1fcd235f8"
   },
-  "boot_validation": "On-disk readback verified. The previous WEX UUID was loaded at installation; new UUID and recovery await boot validation.",
+  "boot_validation": "Booted 2026-11-30 10:50:28 +08:00. Loaded WEX UUID matches, SyncFlip routed in mode 1, native CCS disabled. One valid startup baseline; zero recovery calls and zero restore passes at 10:53:49. Recovery and long-run stability remain unverified.",
   "sleep_candidate_in_active_EFI": false,
   "persistent_sync_mode": 1,
   "previous_running_driver_commit": "7d12d24b5b2fbd4c3f05f51ebc3fccd914f61e8c",
   "previous_running_driver_uuid": "FD3E8A0C-1CA8-386D-8F0B-D22FB47924EA",
-  "full_EFI_commit": "8c59934a2b0787077b7b04c543a334858acbb557"
+  "full_EFI_commit": "f9fe0b53515cf93fca7aa8981aba2ba3b650684a"
 }
