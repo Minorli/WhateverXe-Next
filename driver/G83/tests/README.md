@@ -34,6 +34,13 @@ The physical takeover and subsequent scanout require a separate hardware run.
 
 ## Maintaining test contracts
 
+`tgl_reset_restore` exercises the boot snapshot reader and the post-reset
+restore on a CPU register model. Its independent LNCFCMOCS byte offsets
+follow the [i915 register definitions](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gt_regs.h#L959-L961).
+The last dword, its GSYNC neighbor, and rejection of a failed read are
+checked separately. This does not establish a valid snapshot on real hardware
+or completion of the GPU work that triggered a reset.
+
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
 successful non-render branch provides the increment/submit/one-second wait

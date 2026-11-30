@@ -4,11 +4,12 @@
 本仓库的`main`负责显卡源码、独立插件和脱敏证据；完整EFI由
 `Minorli/g83-11gen-hackintosh-tahoe-efi`的`main`维护。
 
+实际加载版本和源码候选以 [2026-11-30 核验](Issue249-20261130.md)及 [EFI 清单](../deployments/g83-current/efi-manifest.json)为准。
+
 ## 上游与更新流程
 
 主要上游为`b00t0x/WhateverXe`与`xiananliu/g83-11gen-hackintosh-tahoe-efi`。
-另需检查`xiananliu/wex-modified-edition`和`b00t0x/WhateverXe-Graphics`：本机仍依赖
-闭源下游显示增强，源码候选与实际二进制不能混称为“已吸收”。
+另需检查`xiananliu/wex-modified-edition`和`b00t0x/WhateverXe-Graphics`：本机曾依赖闭源下游显示增强，当前使用官方 0.8.6 与 G83 v7 的联合构建。核对实际加载指纹，再决定下游变化是否适用。
 
 每次相关维护：
 

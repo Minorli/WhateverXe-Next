@@ -1,13 +1,13 @@
-# G83 当前部署基线（2026-11-16）
+# G83 当前部署基线（2026-11-30 核验）
 
-11 月 28 日的 G83 驱动组合和实机验收见[本轮整合记录](../../docs/Integration-20261128.md)。下文保留此前版本的记录。
+本机已启动 0.8.6 + v7（驱动源码 `7d12d24`），模式 1 已路由。清单中 187 个文件对应自有 EFI 主线 `b2c5537` 的根 EFI。复位寄存器步长更正和 S0ixStandby 0.5.19 均未安装。见 [#249 与启动核验](../../docs/Issue249-20261130.md)。
 
 这里保存本机活动EFI的脱敏config与完整文件指纹；完整EFI位于
 `Minorli/g83-11gen-hackintosh-tahoe-efi`，准确提交由`efi-manifest.json`的
 `full_EFI_commit`固定。与该提交中的`EFI/OC/config.plist`逐字节相同。
 本仓库不再复制一套完整EFI，避免显卡研究与整机集成各自漂移。
 
-## 当前组合
+## 2026-11-16 组合（历史）
 
 - 下游WEX0.8.1 DEBUG（内部0.8.0），保留本机HDMI/背光增强与TGLProgram记录器。
 - TGLSyncFlip1.0.2，当前routed/armed/mode1；启动参数含
@@ -20,7 +20,7 @@
 RCS/CCS卡死未证明修复，不能把保存本机配置当作稳定性验收。
 系统accelerator、framebuffer与Metal只提供SHA，不包含Apple二进制。
 
-## 脱敏与校验
+## 2026-11-16 脱敏与校验（历史）
 
 仅MLB、SystemSerialNumber、SystemUUID为空，ROM为6字节零；其余配置解析结果与活动EFI
 一致。所有公开非config文件SHA与只读活动EFI一致，清单共167个文件。

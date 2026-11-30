@@ -1,6 +1,6 @@
 # WhateverXe-Next
 
-11 月 28 日的 G83 驱动组合和实机验收见[本轮整合记录](docs/Integration-20261128.md)。下文保留此前版本的记录。
+截至 2026-11-30，本机运行官方 0.8.6 + G83 v7，已核对启动后模式 1 与 CCS 禁用。main 的 `driver/G83` 另含尚未安装的复位寄存器步长更正；睡眠更新仅进自有 EFI 的候选目录。见 [#249、本机证据与候选验证](docs/Issue249-20261130.md)。以下保留此前版本的记录。
 
 **Intel Xe graphics compatibility and stability research for macOS.**
 

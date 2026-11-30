@@ -17122,7 +17122,7 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
        !__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE)) {
      uint32_t whitelist[TGLResetRestore::WhitelistCount],lncf[TGLResetRestore::LncfCount];
      for(unsigned i=0;i<TGLResetRestore::WhitelistCount;++i)whitelist[i]=rr(TGLResetRestore::WhitelistReg[i]);
-     for(unsigned i=0;i<TGLResetRestore::LncfCount;++i)lncf[i]=rr(TGLResetRestore::LncfFirst+i);
+     TGLResetRestore::readLncf(rr, lncf);
      if(TGLResetRestore::sample(whitelist,rr(TGLResetRestore::RcuModeReg),rr(TGLResetRestore::GsyncReg),lncf,tglResetGolden)) {
       __atomic_fetch_add(&tglResetRestoreCounters[6],1U,__ATOMIC_RELAXED);
       if(auto data=OSData::withBytes(&tglResetGolden,sizeof(tglResetGolden))) {

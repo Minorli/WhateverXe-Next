@@ -203,7 +203,8 @@
     "OC/Tools/OpenShell.efi": "15c3b2a0cffecf8865525daa1b590d2605a6c8e093f93019608e750d37db3791",
     "OC/config.plist": "faf2c71b352e70f698f49fe52afd3d3632007ebb2a0ff66a4c5835df2a9215f1"
   },
-  "boot_validation": "pending maintainer reboot",
+  "boot_validation": "2026-11-30: running WEX UUID matched; SyncFlip routed in mode 1. Reset recovery and long-run acceptance on 0.8.6 unverified.",
   "sleep_candidate_in_active_EFI": false,
-  "persistent_sync_mode": 1
+  "persistent_sync_mode": 1,
+  "full_EFI_commit": "b2c55376249405cced29cfc8fd5c6ea58b5a3f29"
 }

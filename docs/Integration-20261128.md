@@ -1,6 +1,8 @@
 # G83 图形整合与 11 月 28 日复核
 
-官方 WhateverXe 0.8.6（30f66045）与 0.8.4 上经过本机观察的 v7（ddf2c12）合并在本仓库的 [g83/0.8.6-v7](https://github.com/Minorli/WhateverXe-Next/commit/7d12d24b5b2fbd4c3f05f51ebc3fccd914f61e8c)。该提交是本机版本的完整源码，包括 noccs、CSB 同上下文完成、CDCLK 和按需复位恢复。main 下的 driver/G83 是这个提交的完整源码。driver/WhateverXe 保留其他尚在研究的改动。可在源码目录运行以下命令。
+11 月 30 日[启动核验与后续源码更正](Issue249-20261130.md)已单独记录；以下保留 11 月 28 日基线。
+
+官方 WhateverXe 0.8.6（30f66045）与 0.8.4 上经过本机观察的 v7（ddf2c12）合并在本仓库的 [g83/0.8.6-v7](https://github.com/Minorli/WhateverXe-Next/commit/7d12d24b5b2fbd4c3f05f51ebc3fccd914f61e8c)。该提交是本机版本的完整源码，包括 noccs、CSB 同上下文完成、CDCLK 和按需复位恢复。11 月 28 日的 main 快照（8867de9）在 driver/G83 保存了这个提交的完整源码。driver/WhateverXe 保留其他尚在研究的改动。可在源码目录运行以下命令。
 
 ```sh
 cd driver/G83
