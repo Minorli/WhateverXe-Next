@@ -1,19 +1,19 @@
 {
   "schema_version": 2,
   "profile": "1.5.0-minor.1",
-  "snapshot_date": "2026-11-28",
-  "source": "sanitized candidate; file hashes refer to the public EFI tree",
+  "snapshot_date": "2026-11-30",
+  "source": "Sanitized on-disk configuration for the next boot; private backup excluded.",
   "full_EFI_repository": "Minorli/g83-11gen-hackintosh-tahoe-efi",
   "full_EFI_path": "EFI",
-  "driver_commit": "7d12d24b5b2fbd4c3f05f51ebc3fccd914f61e8c",
-  "driver_uuid": "FD3E8A0C-1CA8-386D-8F0B-D22FB47924EA",
+  "driver_commit": "0e5097544b5db010cf6fc9abcd50fd194c46c4b3",
+  "driver_uuid": "822420D7-0465-3E44-95DC-518DA7E99510",
   "identity_redactions": [
     "PlatformInfo/Generic/MLB",
     "PlatformInfo/Generic/ROM",
     "PlatformInfo/Generic/SystemSerialNumber",
     "PlatformInfo/Generic/SystemUUID"
   ],
-  "file_count": 187,
+  "file_count": 190,
   "files_sha256": {
     "BOOT/.contentVisibility": "75081b593d15cf6e631971bc6768723f593b88b172477e40ae7d363e4829816d",
     "BOOT/BOOTx64.efi": "d0163dfbe5d2ea46aececd7d7349acfa5b75dfed2993e8489816f3dda71914c8",
@@ -136,6 +136,9 @@
     "OC/Kexts/VoodooSMBus.kext/Contents/Info.plist": "bac32bc1431843f5e6ce6c97333d5efdb12b6e12dd10d6d745083ce3b7456944",
     "OC/Kexts/VoodooSMBus.kext/Contents/MacOS/VoodooSMBus": "4ad13a1856a40c2d2a2ec223f0f1c103fd6931262a5ae5a770de67b0dfabd806",
     "OC/Kexts/VoodooSMBus.kext/Contents/_CodeSignature/CodeResources": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b",
+    "OC/Kexts/WhateverXe-G83-086-L3.kext/Contents/Info.plist": "36b93bb1ae4a37249c367d23cdf23ed7de1022b8ea349044b9ae2f7f2d8fa554",
+    "OC/Kexts/WhateverXe-G83-086-L3.kext/Contents/MacOS/WhateverXe": "04775ed76651201865c3f77b8c1ded93186ad3953dc3114dccdbb155287b4401",
+    "OC/Kexts/WhateverXe-G83-086-L3.kext/Contents/_CodeSignature/CodeResources": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b",
     "OC/Kexts/WhateverXe-G83-086.kext/Contents/Info.plist": "36b93bb1ae4a37249c367d23cdf23ed7de1022b8ea349044b9ae2f7f2d8fa554",
     "OC/Kexts/WhateverXe-G83-086.kext/Contents/MacOS/WhateverXe": "dcde3335365f239f79f2a84cc36cf5329059e667c0aea6bf94aec5574026a076",
     "OC/Kexts/WhateverXe-G83-086.kext/Contents/_CodeSignature/CodeResources": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b",
@@ -201,10 +204,12 @@
     "OC/Resources/Label/Windows.l2x": "c64885a9f5b7717321a49927de98f14d19cbb7ae121a1d0f9f62d7d74daf43e0",
     "OC/Resources/Label/Windows.lbl": "a19afffbcff69562165a6ec37125f07b140dc58f0f14d1522c326c5cab3c09b3",
     "OC/Tools/OpenShell.efi": "15c3b2a0cffecf8865525daa1b590d2605a6c8e093f93019608e750d37db3791",
-    "OC/config.plist": "faf2c71b352e70f698f49fe52afd3d3632007ebb2a0ff66a4c5835df2a9215f1"
+    "OC/config.plist": "148830213c46affd52337cf2244b4b63c59ac91ed6d5ccbb7d1177e1fcd235f8"
   },
-  "boot_validation": "2026-11-30: running WEX UUID matched; SyncFlip routed in mode 1. Reset recovery and long-run acceptance on 0.8.6 unverified.",
+  "boot_validation": "On-disk readback verified. The previous WEX UUID was loaded at installation; new UUID and recovery await boot validation.",
   "sleep_candidate_in_active_EFI": false,
   "persistent_sync_mode": 1,
-  "full_EFI_commit": "b2c55376249405cced29cfc8fd5c6ea58b5a3f29"
+  "previous_running_driver_commit": "7d12d24b5b2fbd4c3f05f51ebc3fccd914f61e8c",
+  "previous_running_driver_uuid": "FD3E8A0C-1CA8-386D-8F0B-D22FB47924EA",
+  "full_EFI_commit": "8c59934a2b0787077b7b04c543a334858acbb557"
 }

@@ -856,7 +856,7 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
-				<string>WhateverXe-G83-086.kext</string>
+				<string>WhateverXe-G83-086-L3.kext</string>
 				<key>Comment</key>
 				<string>WhateverXe 0.8.6 G83 v7 integration</string>
 				<key>Enabled</key>
