@@ -33,6 +33,11 @@ struct XE{
 static uint32_t tglRecoveryCalls{},tglRecoveryReturns{};
 static uint64_t tglRecoveryRecords[16][16]{};
 static TGLRecovery::StampOps tglRecoveryStamp{};
+// The production wrapper publishes a pending reset-restore request after a
+// successful reset.  Keep those opt-in globals in the RAM adapter so the
+// native replay compiles the same wrapper body as the driver.
+static bool tglResetRestoreEnabled{};
+static uint32_t tglResetRestorePending{};
 BODIES
 struct KernelPatcher {
  enum class Error{NoError};

@@ -43,9 +43,9 @@ or completion of the GPU work that triggered a reset.
 
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
-successful non-render branch provides the increment/submit/one-second wait
-sequence; only Blit uses it here. For other engines and failed resets the ICL
-single-pass ordering and accounting remain mandatory. The fixture checks the
+successful branch provides the increment/submit/one-second wait sequence for
+each engine; the engine byte selects the reset path, not completion delivery.
+Failed resets keep the ICL single-pass ordering and accounting. The fixture checks the
 real affected channel, two reload points, raw timeout polarity, no stamp on an
 absent affected channel, bounded call counts and published outcomes. Semantic
 mutants exercise lost or duplicated work, erroneous gating and failure effects.

@@ -66,7 +66,10 @@ int main() {
         field<decltype(&increment)>(eventsVT,0x1D8)=increment;
         field<uint32_t>(affected,0x20)=17;field<uint32_t>(affected,0x17C)=initial;
         initialFailures=initial;nativeOK=ok;replaceScheduler=replaceOwner=replace;timeout=expired;
-        expectStamp=engine==2 && ok && present;
+        // The donor submits the completion stamp after a successful reset for
+        // every engine. RCS is the production failure case; BCS is retained as
+        // a regression check. A missing affected channel still skips it.
+        expectStamp=ok && present;
         resets=resumes=stage=tglRecoveryCalls=tglRecoveryReturns=0;ticks=0;
         std::memset(tglRecoveryRecords,0,sizeof(tglRecoveryRecords));
         XE::wrapTGLRecovery(channel);
