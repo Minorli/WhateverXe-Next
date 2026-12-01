@@ -121,6 +121,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_orphan.hpp"
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -398,6 +399,52 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+}
+
+namespace {
+TGLOrphan::Table tglOrphanTable {};
+bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
+	auto out=OSData::withBytes(static_cast<const void *>(&tglOrphanTable),sizeof(tglOrphanTable));
+	if (!out) return false;
+	const bool ok=out->serialize(serializer);out->release();return ok;
+}
+// Observation-only reads; canonical kernel half only, never written.
+bool tglOrphanU64(uint64_t addr,uint64_t &value) {
+	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	value=*reinterpret_cast<volatile uint64_t *>(addr);return true;
+}
+bool tglOrphanU32(uint64_t addr,uint32_t &value) {
+	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	value=*reinterpret_cast<volatile uint32_t *>(addr);return true;
+}
+}
+
+// Observes the native event timeout before handing it to the original. The
+// fields are the same ones the native event machine uses (accel gate +0x10,
+// per-index stamp pointers +0x28, submitted record +0x104+idx*24). Nothing is
+// written; an unreadable hop only increments invalidIdx.
+int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
+	if (machine && idx>=0 && idx<static_cast<int>(TGLOrphan::Indices)) {
+		++tglOrphanTable.calls;
+		uint64_t accel {},stamps {},slot {};
+		uint32_t sent {},done {};
+		const uint64_t base=reinterpret_cast<uint64_t>(machine);
+		const bool ok=tglOrphanU64(base+0x10,accel) && accel &&
+			tglOrphanU64(accel+0x28,stamps) && stamps &&
+			tglOrphanU32(accel+0x104+static_cast<uint64_t>(idx)*24,sent) &&
+			tglOrphanU64(stamps+static_cast<uint64_t>(idx)*8,slot) && slot &&
+			tglOrphanU32(slot,done);
+		if (ok) {
+			tglOrphanTable.accelSeen=accel;tglOrphanTable.stampsSeen=stamps;tglOrphanTable.slotSeen=slot;
+			tglOrphanTable.lastIdx=static_cast<uint32_t>(idx);
+			tglOrphanTable.lastSent=sent;tglOrphanTable.lastDone=done;
+			uint64_t nowNs {};absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+			TGLOrphan::observe(tglOrphanTable,static_cast<uint32_t>(idx),sent,done,nowNs,10000000000ULL);
+		} else ++tglOrphanTable.invalidIdx;
+	}
+	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
+		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
+	return -1;
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -13071,6 +13118,25 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
 				}
+			}
+			bool orphanOK=false;
+			if (recoveryRequested) {
+				const char *orphanTimeout="__ZN19IGAccelEventMachine12eventTimeoutEi";
+				const uint8_t orphanHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,
+					0x41,0x89,0xF5,0x49,0x89,0xFE,0x48,0x8B,0x47,0x10};
+				orphanOK=size>0x15F22+sizeof(orphanHead) &&
+					patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
+					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead));
+				patcher.clearError();
+				if (orphanOK) {
+					KernelPatcher::RouteRequest hook[] {{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout}};
+					orphanOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
+				}
+				patcher.clearError();
+			}
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLOrphanObserveReady",orphanOK);
+			if (orphanOK) if (auto live=OSSerializer::forTarget(nullptr,tglOrphanSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLOrphanLive",live);live->release();
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
