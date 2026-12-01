@@ -117,9 +117,20 @@ static void eventTests() {
 		const auto entry = legacyEntry(event);
 		assert(entry.flags == 0x8010); // bit4 complete | bit15 same submission
 	}
-	// Same-context waits and preemptions remain unclassified and fatal.
-	for (unsigned detail = 1; detail <= 5; ++detail)
+	// Same-context signal-semaphore wait: captured panic raw
+	// 0x0005000400050004 must reach the native wait-retention path.
+	{
+		const auto event = classify(0x0005000400050004ULL);
+		assert(event.kind == Kind::ElementWait);
+		assert(nativeSemaphoreWait(event));
+		assert(handlerFor(event) == Handler::ElementSwitch);
+		assert(legacyEntry(event).flags == 0x8880); // detail4 wait | bit15 same submission | semaphore 0x800
+	}
+	// Other same-context wait details and non-semaphore detail 4 stay fatal.
+	for (unsigned detail = 1; detail <= 3; ++detail)
 		check(2, 2, false, detail, Kind::Invalid);
+	assert(classify(0x0005000400050000ULL).kind == Kind::Invalid); // detail 4, poll mode
+	check(2, 2, false, 5, Kind::Invalid);
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);

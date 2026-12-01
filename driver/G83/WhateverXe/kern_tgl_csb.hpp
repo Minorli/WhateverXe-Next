@@ -92,10 +92,18 @@ inline Event classify(uint64_t raw) {
 			// item+0x10 into the queue retirement cursor at
 			// scheduler[0xaa0 + index*8] + 0x4000, then promotes the second
 			// item within the same group. i915 likewise treats this shape as
-			// an ordinary non-promote completion. Same-context details 1-4
-			// stay unclassified and fatal, matching i915's
-			// GEM_BUG_ON(switch_detail) on the same path.
+			// an ordinary non-promote completion.
 			event.kind = Kind::ElementComplete;
+		} else if (event.detail == 4 && event.semaphoreWaitMode) {
+			// Same-context signal-semaphore wait (captured raw
+			// 0x0005000400050004: ctx 10, detail 4, semaphore wait mode).
+			// With owner flags 0x18000 clear, the donor's wait branch calls
+			// moveItemToWaitQueue for this entry, i.e. the waited work is
+			// retained in the native dependency queue instead of being
+			// retired; that is the validated retention path, not a
+			// completion. Other same-context wait details (1-3) have no
+			// validated native path and stay fatal.
+			event.kind = Kind::ElementWait;
 		}
 	}
 	return event;
