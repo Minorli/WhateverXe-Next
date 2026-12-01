@@ -429,9 +429,12 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 		uint64_t accel {},stamps {},slot {};
 		uint32_t sent {},done {};
 		const uint64_t base=reinterpret_cast<uint64_t>(machine);
+		// The stamp pointers and submitted records belong to the event machine
+		// itself (em+0x28, em+0x104+idx*24), not to the accelerator gate; the
+		// first build read them off accel and every hop was rejected.
 		const bool ok=tglOrphanU64(base+0x10,accel) && accel &&
-			tglOrphanU64(accel+0x28,stamps) && stamps &&
-			tglOrphanU32(accel+0x104+static_cast<uint64_t>(idx)*24,sent) &&
+			tglOrphanU64(base+0x28,stamps) && stamps &&
+			tglOrphanU32(base+0x104+static_cast<uint64_t>(idx)*24,sent) &&
 			tglOrphanU64(stamps+static_cast<uint64_t>(idx)*8,slot) && slot &&
 			tglOrphanU32(slot,done);
 		if (ok) {
