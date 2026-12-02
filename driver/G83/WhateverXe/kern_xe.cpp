@@ -413,15 +413,15 @@ bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
 // Observation-only reads; canonical kernel half only, never written except the
 // validated stamp slot on the completion path.
 bool tglOrphanU64(uint64_t addr,uint64_t &value) {
-	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	if (addr<0xffffff0000000000ULL || addr>0xffffffffffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint64_t *>(addr);return true;
 }
 bool tglOrphanU32(uint64_t addr,uint32_t &value) {
-	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	if (addr<0xffffff0000000000ULL || addr>0xffffffffffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint32_t *>(addr);return true;
 }
 bool tglOrphanU8(uint64_t addr,uint8_t &value) {
-	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	if (addr<0xffffff0000000000ULL || addr>0xffffffffffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint8_t *>(addr);return true;
 }
 bool tglOrphanOwns(void *ctx,uint32_t idx) {
@@ -474,14 +474,12 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 			uint8_t type {};
 			const uint64_t lut=tglOrphanAccelBase+((flagsOK&&(flags&0x18000))?0xA0280ULL:0xA0290ULL)+static_cast<uint64_t>(idx);
 			const bool lutOK=flagsOK && tglOrphanU8(lut,type);
-			if (lutOK && tglOrphanU64(accel+0x1250,sched) && sched) {
-				tglOrphanTable.schedSeen=sched;
-				tglOrphanTable.typeSeen=type;tglOrphanTable.lutSeen=lutOK?1:0;
-				if (type<8 && tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer) {
-					tglOrphanTable.streamerSeen=streamer;
-					g.streamer=true;
-				}
-			}
+			const bool schedOK=lutOK && tglOrphanU64(accel+0x1250,sched) && sched;
+			const bool streamerOK=schedOK && type<8 && tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer;
+			tglOrphanTable.schedSeen=sched;tglOrphanTable.streamerSeen=streamer;
+			tglOrphanTable.typeSeen=type;
+			tglOrphanTable.lutSeen=(lutOK?1U:0U)|(schedOK?2U:0U)|(streamerOK?4U:0U);
+			g.streamer=streamerOK;
 			if (g.streamer) {
 				// Active/pending contexts exactly as the native timeout obtains them.
 				uint64_t vt {},fn {};
