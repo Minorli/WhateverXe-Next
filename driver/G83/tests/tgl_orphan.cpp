@@ -51,6 +51,29 @@ int main() {
 	assert(isLoop(e, MinNs));
 	e.timeouts = 2;
 	assert(!isLoop(e, MinNs));
+	// Guards: the completion requires every condition; each violation maps to
+	// its own reason bit and never completes.
+	Guards g {};
+	assert(!complete(g));
+	assert(reason(g)!=0);
+	g.armed=g.stuck=g.gapOK=g.streamer=g.ringIdle=true;
+	assert(complete(g) && reason(g)==0);
+	auto fails=[&](auto set,uint64_t bit){ Guards x=g;set(x);return reason(x)==bit && !complete(x); };
+	assert(fails([](Guards &x){x.armed=false;},ArmedOff));
+	assert(fails([](Guards &x){x.stuck=false;},Young));
+	assert(fails([](Guards &x){x.gapOK=false;},Gap));
+	assert(fails([](Guards &x){x.display=true;},Display));
+	assert(fails([](Guards &x){x.sim=true;},Sim));
+	assert(fails([](Guards &x){x.streamer=false;},NoStreamer));
+	assert(fails([](Guards &x){x.owner=true;},Owner));
+	assert(fails([](Guards &x){x.ringIdle=false;},RingBusy));
+	assert(fails([](Guards &x){x.ringUnreadable=true;},RingUnreadable));
+	// Ring idle matches the native masked comparison.
+	assert(ringIdle(0x2a0,0x2a0));
+	assert(ringIdle(0x2000,0x2000));
+	assert(!ringIdle(0x1000,0x2a0));
+	assert(!ringIdle(0x2a4,0x2a0));
+	assert(ringIdle(0x2a2,0x2a4));      // low bits masked, same offset
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
 }

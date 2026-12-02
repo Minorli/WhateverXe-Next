@@ -1,18 +1,18 @@
-// Bounded, read-only observation of the native event-timeout loop.
-// The native IGAccelEventMachine::eventTimeout either returns a channel to
-// restart or NULL, and after a render-domain reset the software port can keep
-// an active context that does not own the timed-out stamp index, so the same
-// index times out every ~5 s while the ring is empty. This layer records what
-// the loop sees so a completion rule can later be written from data instead of
-// inferred. It never writes stamps, never changes admission and never fabricates
-// completions.
+// Bounded observation of the native event-timeout loop plus the guarded
+// orphan-completion rule. After a render-domain reset the software port can
+// keep an active context that does not own the timed-out stamp index; the
+// native event machine then restarts the same channel every few seconds while
+// holding the accelerator lock, and the loop has no terminal state. The rule
+// below only completes the event machine's own bookkeeping for work the reset
+// already destroyed: the same (submitted, completion) pair seen by at least
+// three timeouts over at least ten seconds, a gap of 1..2, the engine ring
+// idle, and no active or pending context owning the index. It never touches a
+// live job and never fabricates GPU execution.
 #ifndef kern_tgl_orphan_hpp
 #define kern_tgl_orphan_hpp
 #include <stdint.h>
 namespace TGLOrphan {
 constexpr unsigned Indices=64,LogSlots=8;
-// One episode = one (submitted,completion) pair observed across consecutive
-// timeouts of the same index.
 struct Episode {
  uint64_t first,last;
  uint32_t idx,sent,done,timeouts;
@@ -23,9 +23,17 @@ struct Table {
  // runtime (all three must be kernel-space pointers during a real episode).
  uint64_t accelSeen,stampsSeen,slotSeen;
  uint32_t lastIdx,lastSent,lastDone;
+ uint64_t armed,completions,lastReason;
  Episode current[Indices];
  Episode log[LogSlots];
 };
+// Reason bits for the last decision (0 = completed).
+enum Reason : uint64_t {
+ ArmedOff=1<<0, Young=1<<1, Gap=1<<2, Display=1<<3, Sim=1<<4,
+ NoStreamer=1<<5, Owner=1<<6, RingBusy=1<<7, RingUnreadable=1<<8, UnusableIdx=1<<9,
+};
+constexpr uint32_t MinTimeouts=3;
+constexpr uint64_t MinStuckNs=10000000000ULL;
 inline bool isLoop(const Episode &e,uint64_t minNs) {
  return e.timeouts>=3 && e.last-e.first>=minNs;
 }
@@ -35,8 +43,6 @@ inline void logEpisode(Table &t,const Episode &e,uint64_t minNs) {
  ++t.logNext;
 }
 // Records one timeout observation for idx (caller guards 0<=idx<Indices).
-// A new pair closes the previous episode. Returns the current episode's
-// timeout count.
 inline uint32_t observe(Table &t,uint32_t idx,uint32_t sent,uint32_t done,
  uint64_t now,uint64_t minNs) {
  auto &e=t.current[idx];
@@ -48,5 +54,28 @@ inline uint32_t observe(Table &t,uint32_t idx,uint32_t sent,uint32_t done,
  e.idx=idx;e.sent=sent;e.done=done;e.timeouts=1;e.first=now;e.last=now;
  return 1;
 }
+// Ring idle exactly as the native event machine compares it.
+inline bool ringIdle(uint32_t head,uint32_t tail) {
+ return (head&0x1FFFFC)==(tail&0x1FFFF8);
+}
+// Guard evaluation for one candidate. Every input is decided by the caller.
+struct Guards {
+ bool armed {},stuck {},gapOK {},display {},sim {};
+ bool streamer {},owner {},ringIdle {},ringUnreadable {};
+};
+inline uint64_t reason(const Guards &g) {
+ uint64_t r=0;
+ if (!g.armed) r|=ArmedOff;
+ if (!g.stuck) r|=Young;
+ if (!g.gapOK) r|=Gap;
+ if (g.display) r|=Display;
+ if (g.sim) r|=Sim;
+ if (!g.streamer) r|=NoStreamer;
+ if (g.owner) r|=Owner;
+ if (g.ringUnreadable) r|=RingUnreadable;
+ else if (!g.ringIdle) r|=RingBusy;
+ return r;
+}
+inline bool complete(const Guards &g) { return reason(g)==0; }
 }
 #endif

@@ -403,12 +403,15 @@ void XE::wrapTGLRecovery(void *channel) {
 
 namespace {
 TGLOrphan::Table tglOrphanTable {};
+mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {};
+bool tglOrphanKillSwitch {};
 bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
 	auto out=OSData::withBytes(static_cast<const void *>(&tglOrphanTable),sizeof(tglOrphanTable));
 	if (!out) return false;
 	const bool ok=out->serialize(serializer);out->release();return ok;
 }
-// Observation-only reads; canonical kernel half only, never written.
+// Observation-only reads; canonical kernel half only, never written except the
+// validated stamp slot on the completion path.
 bool tglOrphanU64(uint64_t addr,uint64_t &value) {
 	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint64_t *>(addr);return true;
@@ -417,37 +420,97 @@ bool tglOrphanU32(uint64_t addr,uint32_t &value) {
 	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint32_t *>(addr);return true;
 }
+bool tglOrphanU8(uint64_t addr,uint8_t &value) {
+	if (addr<0xffffff8000000000ULL || addr>0xffffffefffffffffULL) return false;
+	value=*reinterpret_cast<volatile uint8_t *>(addr);return true;
+}
+bool tglOrphanOwns(void *ctx,uint32_t idx) {
+	if (!ctx) return false;
+	uint64_t ch {};
+	uint32_t si {};
+	return tglOrphanU64(reinterpret_cast<uint64_t>(ctx)+0xB8,ch) && ch &&
+		tglOrphanU32(ch+0x20,si) && si==idx;
+}
 }
 
-// Observes the native event timeout before handing it to the original. The
-// fields are the same ones the native event machine uses (accel gate +0x10,
-// per-index stamp pointers +0x28, submitted record +0x104+idx*24). Nothing is
-// written; an unreadable hop only increments invalidIdx.
+// Observes the native event timeout and, only when every guard proves the
+// timed-out work was already destroyed by a render reset, settles the event
+// machine's own bookkeeping (slot = submitted + signalStampUpdate) and returns
+// "no channel" so this cycle ends instead of restarting the channel again.
+// Any missing hop or live owner leaves the native path untouched.
 int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	if (machine && idx>=0 && idx<static_cast<int>(TGLOrphan::Indices)) {
 		++tglOrphanTable.calls;
-		uint64_t accel {},stamps {},slot {};
-		uint32_t sent {},done {};
 		const uint64_t base=reinterpret_cast<uint64_t>(machine);
-		// The stamp pointers and submitted records belong to the event machine
-		// itself (em+0x28, em+0x104+idx*24), not to the accelerator gate; the
-		// first build read them off accel and every hop was rejected.
-		const bool ok=tglOrphanU64(base+0x10,accel) && accel &&
+		uint64_t accel {},stamps {},slot {},flags {};
+		uint32_t sent {},done {};
+		const bool hops=tglOrphanU64(base+0x10,accel) && accel &&
 			tglOrphanU64(base+0x28,stamps) && stamps &&
 			tglOrphanU32(base+0x104+static_cast<uint64_t>(idx)*24,sent) &&
 			tglOrphanU64(stamps+static_cast<uint64_t>(idx)*8,slot) && slot &&
 			tglOrphanU32(slot,done);
-		if (ok) {
+		if (!hops) {
+			++tglOrphanTable.invalidIdx;
+			tglOrphanTable.lastReason=TGLOrphan::NoStreamer;
+		} else {
 			tglOrphanTable.accelSeen=accel;tglOrphanTable.stampsSeen=stamps;tglOrphanTable.slotSeen=slot;
 			tglOrphanTable.lastIdx=static_cast<uint32_t>(idx);
 			tglOrphanTable.lastSent=sent;tglOrphanTable.lastDone=done;
 			uint64_t nowNs {};absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
-			TGLOrphan::observe(tglOrphanTable,static_cast<uint32_t>(idx),sent,done,nowNs,10000000000ULL);
-		} else ++tglOrphanTable.invalidIdx;
+			TGLOrphan::observe(tglOrphanTable,static_cast<uint32_t>(idx),sent,done,nowNs,TGLOrphan::MinStuckNs);
+			TGLOrphan::Guards g {};
+			g.armed=!tglOrphanKillSwitch && tglOrphanAccelBase;
+			g.stuck=TGLOrphan::isLoop(tglOrphanTable.current[idx],TGLOrphan::MinStuckNs);
+			const int32_t gap=static_cast<int32_t>(sent-done);
+			g.gapOK=gap>=1 && gap<=2;
+			// Same bypasses as the native timeout: display range and simulation.
+			uint32_t displayLo {},displayHi {};
+			const bool flagsOK=tglOrphanU64(accel+0x1190,flags);
+			if (tglOrphanU32(accel+0x11A0,displayLo) && tglOrphanU32(accel+0x11A4,displayHi)) {
+				g.display=static_cast<int32_t>(displayLo)<=idx && idx<=static_cast<int32_t>(displayHi);
+			} else g.display=true;
+			g.sim=!flagsOK || (flags&0x20);
+			uint64_t sched {},streamer {};
+			uint8_t type {};
+			const uint64_t lut=tglOrphanAccelBase+((flagsOK&&(flags&0x18000))?0xA0280ULL:0xA0290ULL)+static_cast<uint64_t>(idx);
+			if (flagsOK && tglOrphanU64(accel+0x1250,sched) && sched && tglOrphanU8(lut,type) && type<8 &&
+				tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer)
+				g.streamer=true;
+			if (g.streamer) {
+				// Active/pending contexts exactly as the native timeout obtains them.
+				uint64_t vt {},fn {};
+				void *active=nullptr,*pending=nullptr;uint64_t busy {};
+				using Active=void (*)(void *,uint32_t,void **,uint64_t *,void **);
+				if (tglOrphanU64(sched,vt) && vt && tglOrphanU64(vt+0x198,fn) && fn)
+					reinterpret_cast<Active>(fn)(reinterpret_cast<void *>(sched),
+						static_cast<uint32_t>(type),&active,&busy,&pending);
+				g.owner=tglOrphanOwns(active,static_cast<uint32_t>(idx))||tglOrphanOwns(pending,static_cast<uint32_t>(idx));
+				uint64_t bar {};
+				if (tglOrphanU64(streamer+0x50,bar) && bar) {
+					uint32_t head {},tail {};
+					if (tglOrphanU32(bar+0x34,head) && tglOrphanU32(bar+0x30,tail)) {
+						g.ringIdle=TGLOrphan::ringIdle(head,tail);
+						g.ringUnreadable=false;
+					} else g.ringUnreadable=true;
+				} else g.ringUnreadable=true;
+			}
+			const uint64_t why=TGLOrphan::reason(g);
+			tglOrphanTable.lastReason=why;
+			tglOrphanTable.armed=g.armed;
+			if (why==0) {
+				__atomic_store_n(reinterpret_cast<volatile uint32_t *>(slot),sent,__ATOMIC_RELEASE);
+				uint64_t bits=1ULL<<static_cast<unsigned>(idx);
+				if (tglOrphanSignalUpdate)
+					reinterpret_cast<void (*)(void *,const uint64_t *)>(tglOrphanSignalUpdate)(
+						reinterpret_cast<void *>(accel),&bits);
+				++tglOrphanTable.completions;
+				return 0;
+			}
+		}
 	}
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
 		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
-	return -1;
+	return 0;
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -13127,11 +13190,16 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				const char *orphanTimeout="__ZN19IGAccelEventMachine12eventTimeoutEi";
 				const uint8_t orphanHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,
 					0x41,0x89,0xF5,0x49,0x89,0xFE,0x48,0x8B,0x47,0x10};
-				orphanOK=size>0x15F22+sizeof(orphanHead) &&
+				const auto stampUpdate=patcher.solveSymbol<mach_vm_address_t>(index,
+					"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);
+				orphanOK=size>0xA02D0 && stampUpdate==address+0x2AB4E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
 					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead));
 				patcher.clearError();
 				if (orphanOK) {
+					tglOrphanAccelBase=address;
+					tglOrphanSignalUpdate=stampUpdate;
+					tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
 					KernelPatcher::RouteRequest hook[] {{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout}};
 					orphanOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
