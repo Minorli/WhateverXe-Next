@@ -462,7 +462,7 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 			g.armed=!tglOrphanKillSwitch && tglOrphanAccelBase;
 			g.stuck=TGLOrphan::isLoop(tglOrphanTable.current[idx],TGLOrphan::MinStuckNs);
 			const int32_t gap=static_cast<int32_t>(sent-done);
-			g.gapOK=gap>=1 && gap<=2;
+			g.gapOK=gap>=1;
 			// Same bypasses as the native timeout: display range and simulation.
 			uint32_t displayLo {},displayHi {};
 			const bool flagsOK=tglOrphanU64(accel+0x1190,flags);
@@ -473,9 +473,15 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 			uint64_t sched {},streamer {};
 			uint8_t type {};
 			const uint64_t lut=tglOrphanAccelBase+((flagsOK&&(flags&0x18000))?0xA0280ULL:0xA0290ULL)+static_cast<uint64_t>(idx);
-			if (flagsOK && tglOrphanU64(accel+0x1250,sched) && sched && tglOrphanU8(lut,type) && type<8 &&
-				tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer)
-				g.streamer=true;
+			const bool lutOK=flagsOK && tglOrphanU8(lut,type);
+			if (lutOK && tglOrphanU64(accel+0x1250,sched) && sched) {
+				tglOrphanTable.schedSeen=sched;
+				tglOrphanTable.typeSeen=type;tglOrphanTable.lutSeen=lutOK?1:0;
+				if (type<8 && tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer) {
+					tglOrphanTable.streamerSeen=streamer;
+					g.streamer=true;
+				}
+			}
 			if (g.streamer) {
 				// Active/pending contexts exactly as the native timeout obtains them.
 				uint64_t vt {},fn {};

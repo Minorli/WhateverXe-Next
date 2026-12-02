@@ -24,6 +24,8 @@ struct Table {
  uint64_t accelSeen,stampsSeen,slotSeen;
  uint32_t lastIdx,lastSent,lastDone;
  uint64_t armed,completions,lastReason;
+ uint64_t schedSeen,streamerSeen;
+ uint32_t typeSeen,lutSeen;
  Episode current[Indices];
  Episode log[LogSlots];
 };
@@ -33,6 +35,9 @@ enum Reason : uint64_t {
  NoStreamer=1<<5, Owner=1<<6, RingBusy=1<<7, RingUnreadable=1<<8, UnusableIdx=1<<9,
 };
 constexpr uint32_t MinTimeouts=3;
+// 2026-12-02 12:01 storm: stuck indices showed submitted-completion gaps of
+// 3, 4, 5, 8, 37 and 189, so any positive gap is a candidate; the reference
+// Fix 1 rule also only requires submitted-slot > 0.
 constexpr uint64_t MinStuckNs=10000000000ULL;
 inline bool isLoop(const Episode &e,uint64_t minNs) {
  return e.timeouts>=3 && e.last-e.first>=minNs;
