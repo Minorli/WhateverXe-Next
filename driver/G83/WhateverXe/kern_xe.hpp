@@ -908,6 +908,8 @@ private:
 	static void wrapTGLRecovery(void *channel);
 	mach_vm_address_t orgTGLOrphanTimeout {};
 	static int wrapTGLOrphanTimeout(void *machine, int idx);
+	mach_vm_address_t orgTGLOrphanFinish {};
+	static int wrapTGLOrphanFinish(void *machine, void *event, uint32_t reason);
 	static void wrapTGLFastCopy(void *context, void *params, const void *rects, void *workarounds);
 	mach_vm_address_t orgTGLHostSubmit {}, orgTGLHostWait {}, orgTGLHostCSB {}, orgTGLHostCSBPanic {}, orgTGLHostCSBIDPanic {};
 	mach_vm_address_t orgTGLHostIRQEnable {}, orgTGLHostIRQClassEnable {}, orgTGLHostIRQClassDisable {};

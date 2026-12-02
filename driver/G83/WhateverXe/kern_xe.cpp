@@ -403,6 +403,7 @@ void XE::wrapTGLRecovery(void *channel) {
 
 namespace {
 TGLOrphan::Table tglOrphanTable {};
+TGLOrphan::Marks tglOrphanMarks {};
 mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {};
 bool tglOrphanKillSwitch {};
 bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
@@ -488,7 +489,17 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 				if (tglOrphanU64(sched,vt) && vt && tglOrphanU64(vt+0x198,fn) && fn)
 					reinterpret_cast<Active>(fn)(reinterpret_cast<void *>(sched),
 						static_cast<uint32_t>(type),&active,&busy,&pending);
-				g.owner=tglOrphanOwns(active,static_cast<uint32_t>(idx))||tglOrphanOwns(pending,static_cast<uint32_t>(idx));
+				// A dying context's own stamp is legitimate to settle: the
+				// teardown owns those buffers and nobody will consume the
+				// completion. Only threads currently inside a marked
+				// finishEvent qualify (2026-12-02 16:47 stackspin: the
+				// teardown blocked in eventTimeout -> checkForProgress).
+				const TGLOrphan::Mark *td=nullptr;
+				void *self=current_thread();
+				if (self) for (auto &m:tglOrphanMarks.m)
+					if (__atomic_load_n(&m.thread,__ATOMIC_ACQUIRE)==self) {td=&m;break;}
+				g.owner=TGLOrphan::ownerBlocks(tglOrphanOwns(active,static_cast<uint32_t>(idx)),TGLOrphan::dyingContext(td,active))||
+					TGLOrphan::ownerBlocks(tglOrphanOwns(pending,static_cast<uint32_t>(idx)),TGLOrphan::dyingContext(td,pending));
 				uint64_t bar {};
 				if (tglOrphanU64(streamer+0x50,bar) && bar) {
 					uint32_t head {},tail {};
@@ -515,6 +526,44 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
 		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
 	return 0;
+}
+
+// Marks threads that are inside a client-teardown finishEvent. The return
+// address identifies the caller (contextStop / commandQueueStop sites); the
+// event object carries the hardware contexts being destroyed. Purely
+// observational for the timeout decision above; the native call is preserved.
+int XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
+	TGLOrphan::Mark *mine=nullptr;
+	if (tglOrphanAccelBase && event) {
+		const auto ra=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+		const int site=ra>tglOrphanAccelBase ? TGLOrphan::siteIndex(ra-tglOrphanAccelBase) : -1;
+		if (site>=0) {
+			const auto &s=TGLOrphan::Sites[site];
+			const auto object=reinterpret_cast<uint8_t *>(event)-s.eventOffset;
+			void *self=current_thread();
+			for (auto &m:tglOrphanMarks.m) {
+				void *expected=nullptr;
+				if (self && __atomic_compare_exchange_n(&m.thread,&expected,self,false,
+					__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {mine=&m;break;}
+			}
+			if (mine) {
+				mine->event=event;
+				for (unsigned i=0;i<2;++i) {
+					uint64_t ctx {};
+					mine->hwctx[i]=nullptr;
+					if (s.hwOffset[i] && tglOrphanU64(reinterpret_cast<uint64_t>(object)+s.hwOffset[i],ctx))
+						mine->hwctx[i]=reinterpret_cast<void *>(ctx);
+				}
+			}
+		}
+	}
+	const int r=(callbackXE && callbackXE->orgTGLOrphanFinish)
+		? FunctionCast(wrapTGLOrphanFinish,callbackXE->orgTGLOrphanFinish)(machine,event,reason) : 0;
+	if (mine) {
+		mine->event=nullptr;mine->hwctx[0]=mine->hwctx[1]=nullptr;
+		__atomic_store_n(&mine->thread,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
+	}
+	return r;
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -13196,15 +13245,22 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 					0x41,0x89,0xF5,0x49,0x89,0xFE,0x48,0x8B,0x47,0x10};
 				const auto stampUpdate=patcher.solveSymbol<mach_vm_address_t>(index,
 					"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);
+				const char *finish="__ZN19IGAccelEventMachine11finishEventEP12IOAccelEventj";
+				const uint8_t finishHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
+					0x41,0x89,0xD7,0x48,0x89,0xFB};
 				orphanOK=size>0xA02D0 && stampUpdate==address+0x2AB4E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
-					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead));
+					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead)) &&
+					patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15E90 &&
+					!memcmp(reinterpret_cast<void *>(address+0x15E90),finishHead,sizeof(finishHead));
 				patcher.clearError();
 				if (orphanOK) {
 					tglOrphanAccelBase=address;
 					tglOrphanSignalUpdate=stampUpdate;
 					tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
-					KernelPatcher::RouteRequest hook[] {{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout}};
+					KernelPatcher::RouteRequest hook[] {
+						{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
+						{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
 					orphanOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
 				patcher.clearError();

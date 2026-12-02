@@ -35,6 +35,31 @@ enum Reason : uint64_t {
  NoStreamer=1<<5, Owner=1<<6, RingBusy=1<<7, RingUnreadable=1<<8, UnusableIdx=1<<9,
 };
 constexpr uint32_t MinTimeouts=3;
+// Client-teardown sites recovered from the 2026-12-02 16:47 stackspin
+// (IOServiceTerminateThread -> eventTimeout+0x70 -> checkForProgress+0xA4).
+// The three callers of finishEvent during a teardown, their event offset in
+// the context object and the hardware-context slots it holds. Return
+// addresses are relative to the accelerator kext base (verified against the
+// local 16.0.32 binary: GL 0x6953C+0x33, CL 0x567A+0x33, queue 0x2F236+0x29).
+struct Site { uint32_t ra,eventOffset,hwOffset[2]; };
+constexpr Site Sites[] {
+ {0x6956F,0x5D0,{0x1298,0}},
+ {0x56AD, 0x5D0,{0x1128,0}},
+ {0x2F25F,0x5C8,{0x6A8,0x6B0}},
+};
+constexpr unsigned SiteCount=sizeof(Sites)/sizeof(Sites[0]);
+inline int siteIndex(uint64_t relativeRA) {
+ for(unsigned i=0;i<SiteCount;++i) if(Sites[i].ra==relativeRA) return static_cast<int>(i);
+ return -1;
+}
+// A teardown mark: the thread currently inside a marked finishEvent, its
+// event and the hardware contexts it is about to destroy.
+struct Mark { void *thread,*event,*hwctx[2]; };
+struct Marks { Mark m[16]; };
+inline bool dyingContext(const Mark *mark,const void *c) {
+ return mark && c && (c==mark->hwctx[0] || c==mark->hwctx[1]);
+}
+inline bool ownerBlocks(bool owns,bool dying) { return owns && !dying; }
 // 2026-12-02 12:01 storm: stuck indices showed submitted-completion gaps of
 // 3, 4, 5, 8, 37 and 189, so any positive gap is a candidate; the reference
 // Fix 1 rule also only requires submitted-slot > 0.

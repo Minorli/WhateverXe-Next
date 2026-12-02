@@ -74,6 +74,24 @@ int main() {
 	assert(!ringIdle(0x1000,0x2a0));
 	assert(!ringIdle(0x2a4,0x2a0));
 	assert(ringIdle(0x2a2,0x2a4));      // low bits masked, same offset
+	// Teardown sites: the three verified callers and their context offsets.
+	assert(siteIndex(0x6956F)==0 && siteIndex(0x56AD)==1 && siteIndex(0x2F25F)==2);
+	assert(siteIndex(0x6956E)==-1 && siteIndex(0)==-1);
+	assert(Sites[0].hwOffset[0]==0x1298 && Sites[1].hwOffset[0]==0x1128);
+	assert(Sites[2].hwOffset[0]==0x6A8 && Sites[2].hwOffset[1]==0x6B0);
+	// A teardown mark only excuses the contexts it is destroying.
+	Mark mark {};
+	int dummy1=0,dummy2=0;
+	mark.hwctx[0]=&dummy1;mark.hwctx[1]=nullptr;
+	assert(dyingContext(&mark,&dummy1));
+	assert(!dyingContext(&mark,&dummy2));
+	assert(!dyingContext(nullptr,&dummy1));
+	assert(!dyingContext(&mark,nullptr));
+	// Owner blocks unless the owning context is the one being torn down.
+	assert(ownerBlocks(true,false));
+	assert(!ownerBlocks(true,true));
+	assert(!ownerBlocks(false,false));
+	assert(!ownerBlocks(false,true));
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
 }
