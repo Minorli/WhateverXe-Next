@@ -112,7 +112,7 @@ struct World {
 		// One successful reset 3 s into the episode, as in every recorded storm
 		// (each native reason-6 timeout restarts the channel through
 		// resetHardwareAndReplay -> wrapTGLRecovery).
-		c = {base, false, m.activeFn, 3 * S, indexResets};
+		c = {base, false, m.activeFn, 3 * S, indexResets, false};
 	}
 	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluateExclusive(m, gate, t, marks, c, machine, idx); }
 	// Three timeouts over 12 s: the third is the first eligible evaluation.
@@ -184,6 +184,8 @@ static void guardTable() {
 	assert(fails([](Guards &x) { x.owner = true; }, Owner));
 	assert(fails([](Guards &x) { x.ownerUnknown = true; }, OwnerUnknown));
 	assert(fails([](Guards &x) { x.resetSeen = false; }, NoReset));
+	assert(fails([](Guards &x) { x.stormOff = true; }, StormOff));
+	{ Guards x = g; x.stormOff = true; x.teardownExempt = true; assert(complete(x)); }
 	{ Guards x = g; x.resetSeen = false; x.teardownExempt = true; assert(complete(x)); }
 	assert(fails([](Guards &x) { x.ringIdle = false; }, RingBusy));
 	assert(fails([](Guards &x) { x.ringUnreadable = true; }, RingUnreadable));
@@ -466,6 +468,21 @@ static void teardown() {
 		leave(mine);
 		World v;                                       // same gap without an owner: case B
 		assert(v.storm().complete);
+	}
+	{ // -wex-no-orphan-storm keeps only the teardown exemption.
+		World w;
+		w.c.stormOff = true;
+		w.m.put<uint32_t>(w.slot, 99);
+		w.m.put<uint32_t>(w.chA + 0x20, 16);
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		assert(w.storm().complete);
+		leave(mine);
+		World v;
+		v.c.stormOff = true;
+		auto d = v.storm();
+		assert(!d.complete && d.reason == StormOff && v.untouched());
 	}
 	{ // Another thread gains nothing from someone else's mark.
 		World w;

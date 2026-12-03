@@ -49,6 +49,8 @@ enum Reason : uint64_t {
  // No successful WEX reset was recorded inside this episode (first timeout
  // .. now); required unless the teardown exemption admitted the owner.
  NoReset=1<<13,
+ // -wex-no-orphan-storm: only the teardown exemption may settle a stamp.
+ StormOff=1<<14,
 };
 constexpr uint32_t MinTimeouts=3;
 // Client-teardown sites recovered from the 2026-12-02 16:47 stackspin
@@ -113,6 +115,7 @@ struct Guards {
  bool streamer {},owner {},ringIdle {},ringUnreadable {};
  bool ownerUnknown {};
  bool resetSeen {},teardownExempt {};
+ bool stormOff {};
 };
 inline uint64_t reason(const Guards &g) {
  uint64_t r=0;
@@ -125,6 +128,7 @@ inline uint64_t reason(const Guards &g) {
  if (g.owner) r|=Owner;
  if (g.ownerUnknown) r|=OwnerUnknown;
  if (!g.resetSeen && !g.teardownExempt) r|=NoReset;
+ if (g.stormOff && !g.teardownExempt) r|=StormOff;
  if (g.ringUnreadable) r|=RingUnreadable;
  else if (!g.ringIdle) r|=RingBusy;
  return r;
@@ -171,6 +175,7 @@ struct Config {
  uint64_t activeContexts; // solved IGScheduler5::getActiveContexts (0 = unknown)
  uint64_t lastResetNs;    // last resetOK recorded by wrapTGLRecovery (0 = none)
  const uint64_t *indexResetNs; // [Indices]: last resetOK whose affected channel had that index
+ bool stormOff;           // -wex-no-orphan-storm (case B disabled, teardown kept)
 };
 // A successful reset inside the episode: after its first timeout and not in
 // the future of this evaluation.
@@ -235,6 +240,7 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   (c.indexResetNs && ownResetBefore(t.current[idx],
    __atomic_load_n(&c.indexResetNs[idx],__ATOMIC_ACQUIRE),now));
  g.armed=!c.killSwitch && c.accelBase;
+ g.stormOff=c.stormOff;
  g.stuck=isLoop(t.current[idx],MinStuckNs);
  const int32_t gap=static_cast<int32_t>(sent-done);
  g.gapOK=gap>=1;

@@ -416,7 +416,7 @@ TGLOrphan::Table tglOrphanTable {};
 TGLOrphan::Marks tglOrphanMarks {};
 TGLOrphan::Gate tglOrphanGate {};
 mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {},tglOrphanActiveContexts {};
-bool tglOrphanKillSwitch {};
+bool tglOrphanKillSwitch {},tglOrphanStormOff {};
 bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
 	auto out=OSData::withBytes(static_cast<const void *>(&tglOrphanTable),sizeof(tglOrphanTable));
 	if (!out) return false;
@@ -467,7 +467,7 @@ struct TGLOrphanKernel {
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
 	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts,
-		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE),tglRecoveryIndexResetNs};
+		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE),tglRecoveryIndexResetNs,tglOrphanStormOff};
 	if (TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
 		reinterpret_cast<uint64_t>(machine),idx).complete)
 		return nullptr;
@@ -13193,6 +13193,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 					tglOrphanActiveContexts=active==address+0x380EC ? active : 0;
 					patcher.clearError();
 					tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
+					tglOrphanStormOff=checkKernelArgument("-wex-no-orphan-storm");
 					KernelPatcher::RouteRequest hook[] {
 						{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
 						{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
