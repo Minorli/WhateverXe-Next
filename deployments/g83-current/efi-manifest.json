@@ -6,7 +6,7 @@
   "full_EFI_repository": "Minorli/g83-11gen-hackintosh-tahoe-efi",
   "full_EFI_path": "EFI",
   "driver_commit": "06d3a52",
-  "driver_uuid": "C29CFFF8-6DFF-384C-BBCF-02C591A3B4D6",
+  "driver_uuid": "59BFDDAE-A4A8-3E58-9341-3DD28B891C65",
   "identity_redactions": [
     "PlatformInfo/Generic/MLB",
     "PlatformInfo/Generic/ROM",
@@ -213,5 +213,5 @@
   "previous_running_driver_uuid": "FD3E8A0C-1CA8-386D-8F0B-D22FB47924EA",
   "full_EFI_commit": "f9fe0b53515cf93fca7aa8981aba2ba3b650684a",
   "file_hashes_as_of": "2026-11-30",
-  "note": "Metadata records the 2026-12-03 driver (v10.5 + teardown-site byte verification, built from 06d3a52); the per-file hashes are the 2026-11-30 snapshot and must be refreshed on the next full manifest pass (the WEX kext and config.plist changed after that snapshot)."
+  "note": "Metadata records the 2026-12-03 driver (v10.5 + teardown-site byte verification, source 06d3a52 + static-check follow-up). Builds are not bit-reproducible (LC_UUID/signature noise): fingerprints identify the deployed binary, not the source commit alone; the per-file hashes are the 2026-11-30 snapshot, to be refreshed on the next manifest pass."
 }
