@@ -110,6 +110,8 @@ private:
 	__attribute__((noinline)) bool processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processDisplay13Framebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	bool installTGLOrphan(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	bool installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size, bool hostOK);
 	__attribute__((noinline)) bool processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	// Separate from generation-selected SKL/ICL patch modules.
 	bool tglRequested {false};

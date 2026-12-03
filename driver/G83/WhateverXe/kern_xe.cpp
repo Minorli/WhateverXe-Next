@@ -13108,114 +13108,10 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// resets keep the single-pass reset/account/resume contract.
 			// Select by firmware mode and exact donor ABI, not host OS or machine.
 			const bool recoveryRequested=checkKernelArgument("-disablegfxfirmware");
-			bool recoveryOK=!recoveryRequested;
-			if (recoveryRequested) {
-				const char *recovery="__ZN18IGAccelFIFOChannel22resetHardwareAndReplayEv";
-				const uint8_t head[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xEC,0x10,
-					0x49,0x89,0xFF,0x4C,0x8B,0xB7,0x30,0x01,0,0,0x4C,0x8D,0x65,0xDC,0x49,0x8B,0x06,
-					0x49,0x8B,0x76,0x20,0x48,0x8B,0x9E,0xB8,0,0,0};
-				const uint8_t failedAndResume[] {0xFF,0x83,0x7C,0x01,0,0,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,
-					0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0};
-				const uint8_t successDispatch[] {0xFF,0x90,0x68,0x01,0,0,0x84,0xC0,0x74,0x09,0x41,0x80,0x7E,0x40,0,0x74,0x08,0xEB,0x72};
-				const uint8_t successPath[] {0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0,
-					0x48,0x85,0xDB,0x74,0xDA,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x80,0x03,0,0,0x8B,0x73,0x20,0x48,0x8B,0x07,0xFF,0x90,0xD8,0x01,0,0,
-					0x48,0x89,0xDF,0xE8,0xFD,0xF9,0xFF,0xFF,0x8B,0x93,0x78,0x01,0,0,0x48,0x8D,0x75,0xD8,0x4C,0x89,0xF7,0xB9,0x40,0x42,0x0F,0,
-					0xE8,0xC4,0x54,0xFF,0xFF,0x84,0xC0,0x74,0xA0,0xFF,0x83,0x7C,0x01,0,0,0xEB,0x98};
-				const uint8_t submitHead[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10,0x48,0x8B,0x47,0x18,0xF6,0x80,0x78,0x0C,0,0,0x02};
-				const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
-				// hostOK already qualifies and routes this exact sleep entry. Call
-				// the routed entry, as the native E8 does, not the saved trampoline.
-				recoveryOK=hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
-					patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
-					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
-					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
-					!memcmp(reinterpret_cast<void *>(address+0x4CA1E),head,sizeof(head)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x4CA5F),failedAndResume,sizeof(failedAndResume)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x4CA4C),successDispatch,sizeof(successDispatch)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x4CAD1),successPath,sizeof(successPath)) &&
-					!memcmp(reinterpret_cast<void *>(submit),submitHead,sizeof(submitHead));
-				patcher.clearError();
-				if (recoveryOK) {
-					// The native poll loses GDRST bits above bit 7 and can wait
-					// indefinitely. Preserve its exact entry/continuations, including
-					// scratch handling, and use its false exit on an unacknowledged reset.
-					static const uint8_t poll[] {0x4c,0x8d,0x3d,0xff,0x84,0x10,0x00,0x8b,0x88,0x1c,0x94,0x00,0x00,0x0f,0xb6,0xd9,0x8b,0x88,0xc4,0xce,0x00,0x00,0xf6,0xc1,0x01,0x74,0x1d,0xc7,0x80,0x00,0x41,0x00,0x00,0xb1,0xb1,0xf0,0xf0,0xc7,0x80,0x04,0x41,0x00,0x00,0xb2,0xb2,0xf0,0xf0,0x83,0xe1,0xfe,0x89,0x88,0xc4,0xce,0x00,0x00,0x4c,0x89,0xff,0x31,0xf6,0xba,0x0a,0x00,0x00,0x00,0xb9,0xe8,0x03,0x00,0x00,0xe8,0x00,0x00,0x00,0x00,0x31,0xff,0xe8,0x00,0x00,0x00,0x00,0x41,0x85,0x5c,0x24,0x70};
-					const int64_t delta=reinterpret_cast<int64_t>(tglResetPollBridge)-static_cast<int64_t>(address+0x43783);
-					static const uint8_t done[]{0x49,0x8b,0x44,0x24,0x50,0x75,0xa8,0xc7,0x80,0x08,0x4a,0,0,0,0,4,0};
-					// The two imported call displacements are relocated by the kernel.
-					recoveryOK=!memcmp(reinterpret_cast<void *>(address+0x4377e),poll,72) &&
-						!memcmp(reinterpret_cast<void *>(address+0x437ca),poll+76,3) &&
-						!memcmp(reinterpret_cast<void *>(address+0x437d1),poll+83,5) &&
-						!memcmp(reinterpret_cast<void *>(address+0x437d6),done,sizeof(done)) && delta>=INT32_MIN && delta<=INT32_MAX;
-					if(recoveryOK) {
-						tglResetPollSuccess=address+0x437dd;tglResetPollFailure=address+0x4374c;
-						uint8_t branch[5]{0xe9};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
-						patcher.routeBlock(address+0x4377e,branch,sizeof(branch));
-						recoveryOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch));
-					}
-					patcher.clearError();
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
-				if (recoveryOK) {
-					tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
-					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
-					recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
-				}
-				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
-					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
-				}
-			}
-			bool orphanOK=false;
-			if (recoveryRequested) {
-				const char *orphanTimeout="__ZN19IGAccelEventMachine12eventTimeoutEi";
-				const uint8_t orphanHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,
-					0x41,0x89,0xF5,0x49,0x89,0xFE,0x48,0x8B,0x47,0x10};
-				const auto stampUpdate=patcher.solveSymbol<mach_vm_address_t>(index,
-					"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);
-				const char *finish="__ZN19IGAccelEventMachine11finishEventEP12IOAccelEventj";
-				const uint8_t finishHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
-					0x41,0x89,0xD7,0x48,0x89,0xFB};
-				orphanOK=size>0xA02D0 && stampUpdate==address+0x2AB4E &&
-					patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
-					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead)) &&
-					// The LUT and scheduler offsets the decision reads are the ones
-					// this eventTimeout body uses; a drifted body means no install.
-					TGLOrphan::anchorsMatch([address](uint32_t offset,uint8_t &b) {
-						b=*reinterpret_cast<const uint8_t *>(address+offset);return true;}) &&
-					patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15E90 &&
-					!memcmp(reinterpret_cast<void *>(address+0x15E90),finishHead,sizeof(finishHead));
-				// The teardown sites must match byte-for-byte before the rule
-				// installs: the call to finishEvent, its displacement and the
-				// reason immediate at each verified return address.
-				if (orphanOK) {
-					auto readImg=[](void *ctx,uint64_t off,uint8_t &v)->bool {
-						v=*reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(ctx)+off);
-						return true;
-					};
-					for (const auto &c:TGLOrphan::SiteCalls)
-						orphanOK=orphanOK && TGLOrphan::verifySite(c,0x15E90,readImg,
-							reinterpret_cast<void *>(address));
-				}
-				patcher.clearError();
-				if (orphanOK) {
-					tglOrphanAccelBase=address;
-					tglOrphanSignalUpdate=stampUpdate;
-					// The owner guard calls scheduler vtable+0x198 only when it is
-					// this routine (anchor audit 2026-11-13: 0x380EC); otherwise the
-					// observer runs but the rule reports OwnerUnknown and never writes.
-					const auto active=patcher.solveSymbol<mach_vm_address_t>(index,
-						"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",address,size);
-					tglOrphanActiveContexts=active==address+0x380EC ? active : 0;
-					patcher.clearError();
-					tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
-					tglOrphanStormOff=checkKernelArgument("-wex-no-orphan-storm");
-					KernelPatcher::RouteRequest hook[] {
-						{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
-						{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
-					orphanOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
-				}
-				patcher.clearError();
-			}
+			// Separate frames (recovery, orphan): keep processTGLAccelerator inside
+			// the DEBUG stack budget. Both are moved unchanged.
+			const bool recoveryOK=!recoveryRequested || installTGLRecovery(patcher,index,address,size,hostOK);
+			const bool orphanOK=recoveryRequested && installTGLOrphan(patcher,index,address,size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLOrphanObserveReady",orphanOK);
 			if (orphanOK) if (auto live=OSSerializer::forTarget(nullptr,tglOrphanSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLOrphanLive",live);live->release();
@@ -13240,6 +13136,124 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			patcher.clearError();
    tglRecordStartOrder(2,nullptr);
 			return true;
+}
+
+// Single-pass recovery installation for the exact 16.0.32 accelerator (moved
+// out of processTGLAccelerator unchanged; called only when recovery is
+// requested). hostOK is the caller's qualification of the routed sleep entry.
+bool XE::installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size, bool hostOK) {
+	bool recoveryOK=false;
+	const char *recovery="__ZN18IGAccelFIFOChannel22resetHardwareAndReplayEv";
+	const uint8_t head[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xEC,0x10,
+		0x49,0x89,0xFF,0x4C,0x8B,0xB7,0x30,0x01,0,0,0x4C,0x8D,0x65,0xDC,0x49,0x8B,0x06,
+		0x49,0x8B,0x76,0x20,0x48,0x8B,0x9E,0xB8,0,0,0};
+	const uint8_t failedAndResume[] {0xFF,0x83,0x7C,0x01,0,0,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,
+		0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0};
+	const uint8_t successDispatch[] {0xFF,0x90,0x68,0x01,0,0,0x84,0xC0,0x74,0x09,0x41,0x80,0x7E,0x40,0,0x74,0x08,0xEB,0x72};
+	const uint8_t successPath[] {0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0,
+		0x48,0x85,0xDB,0x74,0xDA,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x80,0x03,0,0,0x8B,0x73,0x20,0x48,0x8B,0x07,0xFF,0x90,0xD8,0x01,0,0,
+		0x48,0x89,0xDF,0xE8,0xFD,0xF9,0xFF,0xFF,0x8B,0x93,0x78,0x01,0,0,0x48,0x8D,0x75,0xD8,0x4C,0x89,0xF7,0xB9,0x40,0x42,0x0F,0,
+		0xE8,0xC4,0x54,0xFF,0xFF,0x84,0xC0,0x74,0xA0,0xFF,0x83,0x7C,0x01,0,0,0xEB,0x98};
+	const uint8_t submitHead[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10,0x48,0x8B,0x47,0x18,0xF6,0x80,0x78,0x0C,0,0,0x02};
+	const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
+	// hostOK already qualifies and routes this exact sleep entry. Call
+	// the routed entry, as the native E8 does, not the saved trampoline.
+	recoveryOK=hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
+		patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
+		patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
+		patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
+		!memcmp(reinterpret_cast<void *>(address+0x4CA1E),head,sizeof(head)) &&
+		!memcmp(reinterpret_cast<void *>(address+0x4CA5F),failedAndResume,sizeof(failedAndResume)) &&
+		!memcmp(reinterpret_cast<void *>(address+0x4CA4C),successDispatch,sizeof(successDispatch)) &&
+		!memcmp(reinterpret_cast<void *>(address+0x4CAD1),successPath,sizeof(successPath)) &&
+		!memcmp(reinterpret_cast<void *>(submit),submitHead,sizeof(submitHead));
+	patcher.clearError();
+	if (recoveryOK) {
+		// The native poll loses GDRST bits above bit 7 and can wait
+		// indefinitely. Preserve its exact entry/continuations, including
+		// scratch handling, and use its false exit on an unacknowledged reset.
+		static const uint8_t poll[] {0x4c,0x8d,0x3d,0xff,0x84,0x10,0x00,0x8b,0x88,0x1c,0x94,0x00,0x00,0x0f,0xb6,0xd9,0x8b,0x88,0xc4,0xce,0x00,0x00,0xf6,0xc1,0x01,0x74,0x1d,0xc7,0x80,0x00,0x41,0x00,0x00,0xb1,0xb1,0xf0,0xf0,0xc7,0x80,0x04,0x41,0x00,0x00,0xb2,0xb2,0xf0,0xf0,0x83,0xe1,0xfe,0x89,0x88,0xc4,0xce,0x00,0x00,0x4c,0x89,0xff,0x31,0xf6,0xba,0x0a,0x00,0x00,0x00,0xb9,0xe8,0x03,0x00,0x00,0xe8,0x00,0x00,0x00,0x00,0x31,0xff,0xe8,0x00,0x00,0x00,0x00,0x41,0x85,0x5c,0x24,0x70};
+		const int64_t delta=reinterpret_cast<int64_t>(tglResetPollBridge)-static_cast<int64_t>(address+0x43783);
+		static const uint8_t done[]{0x49,0x8b,0x44,0x24,0x50,0x75,0xa8,0xc7,0x80,0x08,0x4a,0,0,0,0,4,0};
+		// The two imported call displacements are relocated by the kernel.
+		recoveryOK=!memcmp(reinterpret_cast<void *>(address+0x4377e),poll,72) &&
+			!memcmp(reinterpret_cast<void *>(address+0x437ca),poll+76,3) &&
+			!memcmp(reinterpret_cast<void *>(address+0x437d1),poll+83,5) &&
+			!memcmp(reinterpret_cast<void *>(address+0x437d6),done,sizeof(done)) && delta>=INT32_MIN && delta<=INT32_MAX;
+		if(recoveryOK) {
+			tglResetPollSuccess=address+0x437dd;tglResetPollFailure=address+0x4374c;
+			uint8_t branch[5]{0xe9};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
+			patcher.routeBlock(address+0x4377e,branch,sizeof(branch));
+			recoveryOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch));
+		}
+		patcher.clearError();
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
+	if (recoveryOK) {
+		tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
+		KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
+		recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
+	}
+	if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
+	}
+	return recoveryOK;
+}
+
+// Orphan-rule installation for the exact 16.0.32 accelerator (moved out of
+// processTGLAccelerator unchanged; called only when recovery is requested).
+// Any anchor, site or route mismatch returns false and nothing is routed.
+bool XE::installTGLOrphan(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	bool orphanOK=false;
+	const char *orphanTimeout="__ZN19IGAccelEventMachine12eventTimeoutEi";
+	const uint8_t orphanHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x18,
+		0x41,0x89,0xF5,0x49,0x89,0xFE,0x48,0x8B,0x47,0x10};
+	const auto stampUpdate=patcher.solveSymbol<mach_vm_address_t>(index,
+		"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",address,size);
+	const char *finish="__ZN19IGAccelEventMachine11finishEventEP12IOAccelEventj";
+	const uint8_t finishHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
+		0x41,0x89,0xD7,0x48,0x89,0xFB};
+	orphanOK=size>0xA02D0 && stampUpdate==address+0x2AB4E &&
+		patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
+		!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead)) &&
+		// The LUT and scheduler offsets the decision reads are the ones
+		// this eventTimeout body uses; a drifted body means no install.
+		TGLOrphan::anchorsMatch([address](uint32_t offset,uint8_t &b) {
+			b=*reinterpret_cast<const uint8_t *>(address+offset);return true;}) &&
+		patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15E90 &&
+		!memcmp(reinterpret_cast<void *>(address+0x15E90),finishHead,sizeof(finishHead));
+	// The teardown sites must match byte-for-byte before the rule
+	// installs: the call to finishEvent, its displacement and the
+	// reason immediate at each verified return address.
+	if (orphanOK) {
+		auto readImg=[](void *ctx,uint64_t off,uint8_t &v)->bool {
+			v=*reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(ctx)+off);
+			return true;
+		};
+		for (const auto &c:TGLOrphan::SiteCalls)
+			orphanOK=orphanOK && TGLOrphan::verifySite(c,0x15E90,readImg,
+				reinterpret_cast<void *>(address));
+	}
+	patcher.clearError();
+	if (orphanOK) {
+		tglOrphanAccelBase=address;
+		tglOrphanSignalUpdate=stampUpdate;
+		// The owner guard calls scheduler vtable+0x198 only when it is
+		// this routine (anchor audit 2026-11-13: 0x380EC); otherwise the
+		// observer runs but the rule reports OwnerUnknown and never writes.
+		const auto active=patcher.solveSymbol<mach_vm_address_t>(index,
+			"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",address,size);
+		tglOrphanActiveContexts=active==address+0x380EC ? active : 0;
+		patcher.clearError();
+		tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
+		tglOrphanStormOff=checkKernelArgument("-wex-no-orphan-storm");
+		KernelPatcher::RouteRequest hook[] {
+			{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
+			{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
+		orphanOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
+	}
+	patcher.clearError();
+	return orphanOK;
 }
 
 bool XE::processDisplay13Shutdown(KernelPatcher &p,size_t index,mach_vm_address_t address,size_t size) {
