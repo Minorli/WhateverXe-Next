@@ -46,6 +46,9 @@ enum Reason : uint64_t {
  Changed=1<<11,
  // Another evaluation held the table; this one went native unobserved.
  Contended=1<<12,
+ // No successful WEX reset was recorded inside this episode (first timeout
+ // .. now); required unless the teardown exemption admitted the owner.
+ NoReset=1<<13,
 };
 constexpr uint32_t MinTimeouts=3;
 // Client-teardown sites recovered from the 2026-12-02 16:47 stackspin
@@ -106,6 +109,7 @@ struct Guards {
  bool armed {},stuck {},gapOK {},display {},sim {};
  bool streamer {},owner {},ringIdle {},ringUnreadable {};
  bool ownerUnknown {};
+ bool resetSeen {},teardownExempt {};
 };
 inline uint64_t reason(const Guards &g) {
  uint64_t r=0;
@@ -117,6 +121,7 @@ inline uint64_t reason(const Guards &g) {
  if (!g.streamer) r|=NoStreamer;
  if (g.owner) r|=Owner;
  if (g.ownerUnknown) r|=OwnerUnknown;
+ if (!g.resetSeen && !g.teardownExempt) r|=NoReset;
  if (g.ringUnreadable) r|=RingUnreadable;
  else if (!g.ringIdle) r|=RingBusy;
  return r;
@@ -161,7 +166,13 @@ struct Config {
  uint64_t accelBase;   // accelerator kext base (0 = not installed)
  bool killSwitch;      // -wex-no-orphan-complete
  uint64_t activeContexts; // solved IGScheduler5::getActiveContexts (0 = unknown)
+ uint64_t lastResetNs;    // last resetOK recorded by wrapTGLRecovery (0 = none)
 };
+// A successful reset inside the episode: after its first timeout and not in
+// the future of this evaluation.
+inline bool resetInside(const Episode &e,uint64_t resetNs,uint64_t now) {
+ return resetNs && resetNs>=e.first && resetNs<=now;
+}
 struct Decision { bool complete; uint64_t reason; };
 
 // Owner of `idx` among the native active/pending contexts. An empty port is
@@ -207,8 +218,10 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  t.accelSeen=accel;t.stampsSeen=stamps;t.slotSeen=slot;
  t.lastIdx=static_cast<uint32_t>(idx);
  t.lastSent=sent;t.lastDone=done;
- observe(t,static_cast<uint32_t>(idx),sent,done,env.now(),MinStuckNs);
+ const uint64_t now=env.now();
+ observe(t,static_cast<uint32_t>(idx),sent,done,now,MinStuckNs);
  Guards g {};
+ g.resetSeen=resetInside(t.current[idx],c.lastResetNs,now);
  g.armed=!c.killSwitch && c.accelBase;
  g.stuck=isLoop(t.current[idx],MinStuckNs);
  const int32_t gap=static_cast<int32_t>(sent-done);
@@ -252,6 +265,9 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   g.ownerUnknown=!portsOK || ownsActive==Owns::Unknown || ownsPending==Owns::Unknown;
   g.owner=ownerBlocks(ownsActive==Owns::Yes,dyingContext(td,active))||
    ownerBlocks(ownsPending==Owns::Yes,dyingContext(td,pending));
+  // The exemption was used: an owner exists and every owner is dying.
+  g.teardownExempt=!g.owner && ((ownsActive==Owns::Yes && dyingContext(td,active))||
+   (ownsPending==Owns::Yes && dyingContext(td,pending)));
   uint64_t bar {};
   if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
    uint32_t head {},tail {};

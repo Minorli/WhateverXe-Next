@@ -368,6 +368,8 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
+// Uptime (ns) of the last successful WEX reset; read by the orphan rule.
+uint64_t tglRecoveryLastResetNs {};
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
@@ -387,6 +389,10 @@ void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	if (result.resetOK) {
+		uint64_t ns {};absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+		__atomic_store_n(&tglRecoveryLastResetNs,ns,__ATOMIC_RELEASE);
+	}
 	if(result.resetOK && tglResetRestoreEnabled)
 		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
 	uint64_t after {};clock_get_uptime(&after);
@@ -456,7 +462,8 @@ struct TGLOrphanKernel {
 // Any missing hop or live owner leaves the native path untouched.
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
-	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts};
+	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts,
+		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE)};
 	if (TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
 		reinterpret_cast<uint64_t>(machine),idx).complete)
 		return nullptr;

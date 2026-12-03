@@ -108,7 +108,10 @@ struct World {
 		m.put<uint32_t>(chB + 0x20, 41);
 		m.active = reinterpret_cast<void *>(ctxA);
 		m.self = &thread1;
-		c = {base, false, m.activeFn};
+		// One successful reset 3 s into the episode, as in every recorded storm
+		// (each native reason-6 timeout restarts the channel through
+		// resetHardwareAndReplay -> wrapTGLRecovery).
+		c = {base, false, m.activeFn, 3 * S};
 	}
 	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluateExclusive(m, gate, t, marks, c, machine, idx); }
 	// Three timeouts over 12 s: the third is the first eligible evaluation.
@@ -168,7 +171,7 @@ static void guardTable() {
 	Guards g {};
 	assert(!complete(g));
 	assert(reason(g) != 0);
-	g.armed = g.stuck = g.gapOK = g.streamer = g.ringIdle = true;
+	g.armed = g.stuck = g.gapOK = g.streamer = g.ringIdle = g.resetSeen = true;
 	assert(complete(g) && reason(g) == 0);
 	auto fails = [&](auto set, uint64_t bit) { Guards x = g; set(x); return reason(x) == bit && !complete(x); };
 	assert(fails([](Guards &x) { x.armed = false; }, ArmedOff));
@@ -179,6 +182,8 @@ static void guardTable() {
 	assert(fails([](Guards &x) { x.streamer = false; }, NoStreamer));
 	assert(fails([](Guards &x) { x.owner = true; }, Owner));
 	assert(fails([](Guards &x) { x.ownerUnknown = true; }, OwnerUnknown));
+	assert(fails([](Guards &x) { x.resetSeen = false; }, NoReset));
+	{ Guards x = g; x.resetSeen = false; x.teardownExempt = true; assert(complete(x)); }
 	assert(fails([](Guards &x) { x.ringIdle = false; }, RingBusy));
 	assert(fails([](Guards &x) { x.ringUnreadable = true; }, RingUnreadable));
 	// Ring idle matches the native masked comparison.
@@ -291,6 +296,24 @@ static void production() {
 		w.m.active = nullptr;
 		assert(w.storm().complete);
 	}
+	// The documented premise "the reset destroyed the work" (§6) needs a reset:
+	// a stamp that is merely waiting (dependency, parked queue, display off)
+	// with no reset in its episode must not be settled.
+	assert(blocked([](World &w) { w.c.lastResetNs = 0; }, NoReset));
+	{ // A reset before the episode began did not destroy this submission.
+		World w;
+		w.m.clock = 0;
+		w.c.lastResetNs = 0;
+		w.at(5); w.at(11);
+		w.c.lastResetNs = 2 * S;
+		auto d = w.at(17);
+		assert(!d.complete && d.reason == NoReset && w.untouched());
+		w.c.lastResetNs = 18 * S;                    // not yet happened at t=17 s
+		d = w.at(17);
+		assert(!d.complete && (d.reason & NoReset));
+		w.c.lastResetNs = 5 * S;                     // exactly at the first timeout
+		assert(w.at(18).complete);
+	}
 	{ // The SCI flag selects the SCI LUT: engine byte 5 resolves streamer slot 5.
 		World w;
 		w.m.put<uint64_t>(w.accel + 0x1190, 0x8000);
@@ -380,6 +403,25 @@ static void teardown() {
 		assert(d.complete && w.m.get<uint32_t>(w.slot) == 100);
 		leave(mine);
 		assert(w.marks.m[0].thread == nullptr && w.marks.m[0].hwctx[0] == nullptr);
+	}
+	{ // The teardown exemption does not need a reset (C class: no recovery ran),
+	  // but a teardown thread without an owning dying context is case B and does.
+		World w;
+		w.c.lastResetNs = 0;
+		w.m.put<uint32_t>(w.chA + 0x20, 16);
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		assert(w.storm().complete);
+		leave(mine);
+		World v;
+		v.c.lastResetNs = 0;
+		uint64_t o2 = v.m.add(0xffffff8000d00000ULL, 0x1300);
+		v.m.put(o2 + 0x1298, v.ctxB);                  // destroying B; nobody owns idx 16
+		mine = enter(v.m, v.marks, v.base, v.base + 0x6956F, reinterpret_cast<void *>(o2 + 0x5D0));
+		auto d = v.storm();
+		assert(!d.complete && d.reason == NoReset && v.untouched());
+		leave(mine);
 	}
 	{ // Another thread gains nothing from someone else's mark.
 		World w;
