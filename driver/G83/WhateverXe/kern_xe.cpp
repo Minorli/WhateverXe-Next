@@ -404,7 +404,7 @@ void XE::wrapTGLRecovery(void *channel) {
 namespace {
 TGLOrphan::Table tglOrphanTable {};
 TGLOrphan::Marks tglOrphanMarks {};
-mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {};
+mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {},tglOrphanActiveContexts {};
 bool tglOrphanKillSwitch {};
 bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
 	auto out=OSData::withBytes(static_cast<const void *>(&tglOrphanTable),sizeof(tglOrphanTable));
@@ -455,7 +455,7 @@ struct TGLOrphanKernel {
 // Any missing hop or live owner leaves the native path untouched.
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
-	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch};
+	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts};
 	if (TGLOrphan::evaluate(env,tglOrphanTable,tglOrphanMarks,config,reinterpret_cast<uint64_t>(machine),idx).complete)
 		return nullptr;
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
@@ -13168,6 +13168,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				if (orphanOK) {
 					tglOrphanAccelBase=address;
 					tglOrphanSignalUpdate=stampUpdate;
+					// The owner guard calls scheduler vtable+0x198 only when it is
+					// this routine (anchor audit 2026-11-13: 0x380EC); otherwise the
+					// observer runs but the rule reports OwnerUnknown and never writes.
+					const auto active=patcher.solveSymbol<mach_vm_address_t>(index,
+						"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",address,size);
+					tglOrphanActiveContexts=active==address+0x380EC ? active : 0;
+					patcher.clearError();
 					tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
 					KernelPatcher::RouteRequest hook[] {
 						{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},

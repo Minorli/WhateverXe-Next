@@ -104,7 +104,7 @@ struct World {
 		m.put<uint32_t>(chB + 0x20, 41);
 		m.active = reinterpret_cast<void *>(ctxA);
 		m.self = &thread1;
-		c = {base, false};
+		c = {base, false, m.activeFn};
 	}
 	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluate(m, t, marks, c, machine, idx); }
 	// Three timeouts over 12 s: the third is the first eligible evaluation.
@@ -174,6 +174,7 @@ static void guardTable() {
 	assert(fails([](Guards &x) { x.sim = true; }, Sim));
 	assert(fails([](Guards &x) { x.streamer = false; }, NoStreamer));
 	assert(fails([](Guards &x) { x.owner = true; }, Owner));
+	assert(fails([](Guards &x) { x.ownerUnknown = true; }, OwnerUnknown));
 	assert(fails([](Guards &x) { x.ringIdle = false; }, RingBusy));
 	assert(fails([](Guards &x) { x.ringUnreadable = true; }, RingUnreadable));
 	// Ring idle matches the native masked comparison.
@@ -249,6 +250,22 @@ static void production() {
 	assert(blocked([](World &w) { w.m.pending = reinterpret_cast<void *>(w.ctxB); w.m.put<uint32_t>(w.chB + 0x20, 16); }, Owner));
 	assert(blocked([](World &w) { w.m.put<uint32_t>(w.bar + 0x34, 0x1000); }, RingBusy));
 	assert(blocked([](World &w) { w.m.put<uint64_t>(w.streamer + 0x50, 0); }, RingUnreadable));
+	// Owner unknown is not "no owner": an unreadable getActiveContexts hop, a
+	// vtable slot that is not the solved getActiveContexts, or an unreadable
+	// context/channel must block (docs §6: "no active or pending context owns
+	// the index" is a proven fact, not a default).
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.vt + 0x198, 0); }, OwnerUnknown));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.sched, 0); }, OwnerUnknown));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.vt + 0x198, 0xffffff7f80039000ULL); }, OwnerUnknown));
+	assert(blocked([](World &w) { w.c.activeContexts = 0; }, OwnerUnknown));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.ctxA + 0xB8, 0); }, OwnerUnknown));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.ctxA + 0xB8, 0x1000); }, OwnerUnknown));
+	assert(blocked([](World &w) { w.m.pending = reinterpret_cast<void *>(0xffffff8000e00000ULL); }, OwnerUnknown));
+	{ // Both ports empty is a readable "no owner" and still admits.
+		World w;
+		w.m.active = nullptr;
+		assert(w.storm().complete);
+	}
 	{ // The SCI flag selects the SCI LUT: engine byte 5 resolves streamer slot 5.
 		World w;
 		w.m.put<uint64_t>(w.accel + 0x1190, 0x8000);

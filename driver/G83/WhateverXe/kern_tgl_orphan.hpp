@@ -33,6 +33,9 @@ struct Table {
 enum Reason : uint64_t {
  ArmedOff=1<<0, Young=1<<1, Gap=1<<2, Display=1<<3, Sim=1<<4,
  NoStreamer=1<<5, Owner=1<<6, RingBusy=1<<7, RingUnreadable=1<<8, UnusableIdx=1<<9,
+ // The active/pending owner could not be established (hop unreadable, or the
+ // scheduler slot is not the solved getActiveContexts).
+ OwnerUnknown=1<<10,
 };
 constexpr uint32_t MinTimeouts=3;
 // Client-teardown sites recovered from the 2026-12-02 16:47 stackspin
@@ -92,6 +95,7 @@ inline bool ringIdle(uint32_t head,uint32_t tail) {
 struct Guards {
  bool armed {},stuck {},gapOK {},display {},sim {};
  bool streamer {},owner {},ringIdle {},ringUnreadable {};
+ bool ownerUnknown {};
 };
 inline uint64_t reason(const Guards &g) {
  uint64_t r=0;
@@ -102,6 +106,7 @@ inline uint64_t reason(const Guards &g) {
  if (g.sim) r|=Sim;
  if (!g.streamer) r|=NoStreamer;
  if (g.owner) r|=Owner;
+ if (g.ownerUnknown) r|=OwnerUnknown;
  if (g.ringUnreadable) r|=RingUnreadable;
  else if (!g.ringIdle) r|=RingBusy;
  return r;
@@ -121,15 +126,20 @@ constexpr uint64_t FlagSim=0x20,FlagSCI=0x18000;
 struct Config {
  uint64_t accelBase;   // accelerator kext base (0 = not installed)
  bool killSwitch;      // -wex-no-orphan-complete
+ uint64_t activeContexts; // solved IGScheduler5::getActiveContexts (0 = unknown)
 };
 struct Decision { bool complete; uint64_t reason; };
 
-// Owner of `idx` among the native active/pending contexts.
-template<class Env> bool owns(Env &env,void *ctx,uint32_t idx) {
- if (!ctx) return false;
+// Owner of `idx` among the native active/pending contexts. An empty port is
+// a known non-owner; a context whose channel or index cannot be read is
+// Unknown, never "does not own".
+enum class Owns : uint8_t { No, Yes, Unknown };
+template<class Env> Owns owns(Env &env,void *ctx,uint32_t idx) {
+ if (!ctx) return Owns::No;
  uint64_t ch {};uint32_t si {};
- return env.u64(reinterpret_cast<uint64_t>(ctx)+Off::ContextChannel,ch) && ch &&
-  env.u32(ch+Off::ChannelIndex,si) && si==idx;
+ if (!env.u64(reinterpret_cast<uint64_t>(ctx)+Off::ContextChannel,ch) || !ch ||
+  !env.u32(ch+Off::ChannelIndex,si)) return Owns::Unknown;
+ return si==idx ? Owns::Yes : Owns::No;
 }
 inline const Mark *markOf(const Marks &marks,void *self) {
  if (!self) return nullptr;
@@ -187,18 +197,25 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  t.lutSeen=(lutOK?1U:0U)|(schedOK?2U:0U)|(streamerOK?4U:0U);
  g.streamer=streamerOK;
  if (g.streamer) {
-  // Active/pending contexts exactly as the native timeout obtains them.
+  // Active/pending contexts exactly as the native timeout obtains them,
+  // through the scheduler vtable, but only when that slot is the solved
+  // getActiveContexts: otherwise the ports are unknown, not empty.
   uint64_t vt {},fn {};
   void *active=nullptr,*pending=nullptr;
-  if (env.u64(sched,vt) && vt && env.u64(vt+Off::SchedActiveSlot,fn) && fn)
+  const bool portsOK=c.activeContexts && env.u64(sched,vt) && vt &&
+   env.u64(vt+Off::SchedActiveSlot,fn) && fn==c.activeContexts;
+  if (portsOK)
    env.activeContexts(fn,sched,static_cast<uint32_t>(type),&active,&pending);
   // A dying context's own stamp is legitimate to settle: the teardown owns
   // those buffers and nobody will consume the completion. Only threads
   // currently inside a marked finishEvent qualify (2026-12-02 16:47
   // stackspin: the teardown blocked in eventTimeout -> checkForProgress).
   const Mark *td=markOf(marks,env.thread());
-  g.owner=ownerBlocks(owns(env,active,static_cast<uint32_t>(idx)),dyingContext(td,active))||
-   ownerBlocks(owns(env,pending,static_cast<uint32_t>(idx)),dyingContext(td,pending));
+  const Owns ownsActive=owns(env,active,static_cast<uint32_t>(idx));
+  const Owns ownsPending=owns(env,pending,static_cast<uint32_t>(idx));
+  g.ownerUnknown=!portsOK || ownsActive==Owns::Unknown || ownsPending==Owns::Unknown;
+  g.owner=ownerBlocks(ownsActive==Owns::Yes,dyingContext(td,active))||
+   ownerBlocks(ownsPending==Owns::Yes,dyingContext(td,pending));
   uint64_t bar {};
   if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
    uint32_t head {},tail {};
