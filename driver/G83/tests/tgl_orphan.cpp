@@ -66,6 +66,7 @@ struct World {
 	Marks marks {};
 	Gate gate {};
 	Config c {};
+	uint64_t indexResets[Indices] {};
 	uint64_t base = 0xffffff7f80000000ULL;
 	uint64_t machine, accel, stamps, slot, sched, vt, streamer, bar, ctxA, ctxB, chA, chB;
 	int idx = 16;
@@ -111,7 +112,7 @@ struct World {
 		// One successful reset 3 s into the episode, as in every recorded storm
 		// (each native reason-6 timeout restarts the channel through
 		// resetHardwareAndReplay -> wrapTGLRecovery).
-		c = {base, false, m.activeFn, 3 * S};
+		c = {base, false, m.activeFn, 3 * S, indexResets};
 	}
 	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluateExclusive(m, gate, t, marks, c, machine, idx); }
 	// Three timeouts over 12 s: the third is the first eligible evaluation.
@@ -313,6 +314,33 @@ static void production() {
 		assert(!d.complete && (d.reason & NoReset));
 		w.c.lastResetNs = 5 * S;                     // exactly at the first timeout
 		assert(w.at(18).complete);
+	}
+	{ // The reset of this very channel may precede the episode: WEX recovery
+	  // increments the affected index's submitted count and submits a stamp,
+	  // so a stamp that then never arrives (§8.6: target 0xcc54, observed
+	  // 0xcc4a) starts a new (submitted, completed) pair after the reset.
+		World w;
+		w.c.lastResetNs = 0;
+		w.indexResets[16] = 1 * S;                   // reset of idx 16's channel
+		w.at(4); w.at(10);
+		assert(w.at(16).complete);
+		World late;                                  // more than 10 s before the episode
+		late.c.lastResetNs = 0;
+		late.indexResets[16] = 1 * S;
+		late.at(12); late.at(18);
+		auto d = late.at(24);
+		assert(!d.complete && d.reason == NoReset);
+		World other;                                 // another channel's reset does not count
+		other.c.lastResetNs = 0;
+		other.indexResets[17] = 1 * S;
+		other.at(4); other.at(10);
+		d = other.at(16);
+		assert(!d.complete && d.reason == NoReset);
+		World none;                                  // no per-index table: global rule only
+		none.c.lastResetNs = 0;
+		none.c.indexResetNs = nullptr;
+		none.at(4); none.at(10);
+		assert(none.at(16).reason == NoReset);
 	}
 	{ // The SCI flag selects the SCI LUT: engine byte 5 resolves streamer slot 5.
 		World w;

@@ -370,6 +370,8 @@ namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 // Uptime (ns) of the last successful WEX reset; read by the orphan rule.
 uint64_t tglRecoveryLastResetNs {};
+// Same, per affected channel stamp index (TGLOrphan::Indices entries).
+uint64_t tglRecoveryIndexResetNs[TGLOrphan::Indices] {};
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
@@ -392,6 +394,8 @@ void XE::wrapTGLRecovery(void *channel) {
 	if (result.resetOK) {
 		uint64_t ns {};absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
 		__atomic_store_n(&tglRecoveryLastResetNs,ns,__ATOMIC_RELEASE);
+		if (result.affected && result.index<TGLOrphan::Indices)
+			__atomic_store_n(&tglRecoveryIndexResetNs[result.index],ns,__ATOMIC_RELEASE);
 	}
 	if(result.resetOK && tglResetRestoreEnabled)
 		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
@@ -463,7 +467,7 @@ struct TGLOrphanKernel {
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
 	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts,
-		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE)};
+		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE),tglRecoveryIndexResetNs};
 	if (TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
 		reinterpret_cast<uint64_t>(machine),idx).complete)
 		return nullptr;

@@ -170,11 +170,18 @@ struct Config {
  bool killSwitch;      // -wex-no-orphan-complete
  uint64_t activeContexts; // solved IGScheduler5::getActiveContexts (0 = unknown)
  uint64_t lastResetNs;    // last resetOK recorded by wrapTGLRecovery (0 = none)
+ const uint64_t *indexResetNs; // [Indices]: last resetOK whose affected channel had that index
 };
 // A successful reset inside the episode: after its first timeout and not in
 // the future of this evaluation.
 inline bool resetInside(const Episode &e,uint64_t resetNs,uint64_t now) {
  return resetNs && resetNs>=e.first && resetNs<=now;
+}
+// The reset of this index's own channel may precede the episode by at most
+// MinStuckNs: WEX recovery increments that index's submitted count and
+// submits a stamp, so if the stamp never arrives the stuck pair is new.
+inline bool ownResetBefore(const Episode &e,uint64_t resetNs,uint64_t now) {
+ return resetNs && resetNs<=now && resetNs+MinStuckNs>=e.first;
 }
 struct Decision { bool complete; uint64_t reason; };
 
@@ -224,7 +231,9 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  const uint64_t now=env.now();
  observe(t,static_cast<uint32_t>(idx),sent,done,now,MinStuckNs);
  Guards g {};
- g.resetSeen=resetInside(t.current[idx],c.lastResetNs,now);
+ g.resetSeen=resetInside(t.current[idx],c.lastResetNs,now) ||
+  (c.indexResetNs && ownResetBefore(t.current[idx],
+   __atomic_load_n(&c.indexResetNs[idx],__ATOMIC_ACQUIRE),now));
  g.armed=!c.killSwitch && c.accelBase;
  g.stuck=isLoop(t.current[idx],MinStuckNs);
  const int32_t gap=static_cast<int32_t>(sent-done);
