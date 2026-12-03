@@ -108,3 +108,37 @@ PHY: 802.11ac, Channel 40 (5GHz, 40MHz), Security: WPA2 Enterprise (802.1X)
 - 问：~65 秒关联时间的构成（固件加载/扫描/802.1X 认证各占多少）？哪些在 itlwm 驱动侧可优化、哪些在系统策略侧？
 - 问：DHCP 多次 INIT 是否与 IPv6 RA/交换机行为相关？
 - 问：上游 itlwm 是否有已知的开机慢关联问题与修复？
+
+## 7. 维护者补采结果（按 §13.1 命令，针对 14:00:07 启动）
+
+```text
+# 4 次自动加入的信道限定扫描全部立即失败（14:00:18.33–18.37）：
+14:00:18.337 AutoJoin: Failed auto-join scan request with channels {( ... )}
+14:00:18.347 AutoJoin: Failed auto-join scan request with channels {( ... )}
+14:00:18.367 AutoJoin: Failed auto-join scan request with channels {( ... )}
+14:00:18.375 AutoJoin: Failed auto-join scan request with channels {( ... )}
+
+# 802.1X 控制接口不可用：
+14:00:14.194 configd: dlsym cannot find symbol stop in EAPOLController.bundle
+14:00:14.194 configd: dlsym cannot find symbol stop_EAPOLController
+14:00:17.011 airportd: CWFEAP8021X not found with ...
+14:00:26.047 airportd: CWEAPOLClient eapolClientControlMode: failed to retrieve 8021X state (2)
+14:00:32.752 airportd: CWEAPOLClient eapolClientControlMode: failed to retrieve 8021X state (2)
+
+# 登录状态：
+14:00:14.425 loginwindow: login state: InitialState
+14:00:24.321 loginwindow: login state: WindowServer...（此后 airportd 日志不再出现 no user logged in）
+14:01:12.253 configd: en1 link ACTIVE
+
+# 窗口内唯一完成的 SCAN 请求在 link ACTIVE 之后：
+14:01:41.262 END REQ [SCAN] took 8.937551863s
+
+# 802.1X 配置描述文件：profiles show -type configuration 无 802/EAP 输出（未装描述文件）
+```
+
+**维护者解读（供审查者确认）**：
+- H1 得到强支持：自动加入的信道限定扫描请求**全部失败**（驱动不支持该 API），窗口内没有为关联服务的成功扫描；
+- HD1/H3：`CWFEAP8021X not found` + EAPOLController 符号加载失败——airportd 的 802.1X 控制通道不可用，
+  链路状态很可能由驱动自身报告；EAP 由驱动内部完成或在 link up 后才进行；
+- 关联阶段的 54 秒里，airportd 可见的只有失败重试，成功路径在驱动内部，**需要 itlwm 侧日志级别**
+  （该驱动不写统一日志）才能进一步分解——驱动侧修改的前提已具备（H1 明确）。
