@@ -13,6 +13,7 @@
 // these cases does not establish that a settled stamp's work was destroyed on
 // real hardware; that needs a live storm with TGLOrphanLive/TGLRecoveryLive.
 #include "../WhateverXe/kern_tgl_orphan.hpp"
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -562,10 +563,37 @@ int main() {
 	img[SiteCalls[0].ra-9]=0x42;
 	assert(!TGLOrphan::verifySite(SiteCalls[0],0x15E90,readImg,&img));
 	img[SiteCalls[0].ra-9]=0x41;
-	// wrong target refuses
+	// wrong opcode refuses
 	const uint32_t ridx=SiteCalls[1].ra-5;
 	img[ridx]=0x90;
 	assert(!TGLOrphan::verifySite(SiteCalls[1],0x15E90,readImg,&img));
+	img[ridx]=0xE8;
+	assert(TGLOrphan::verifySite(SiteCalls[1],0x15E90,readImg,&img));
+	// A call whose displacement lands anywhere but finishEvent refuses: one
+	// byte off, and a call that targets the timeout routine instead.
+	for (const auto &c:SiteCalls) {
+		img[c.ra-4]^=1;
+		assert(!TGLOrphan::verifySite(c,0x15E90,readImg,&img));
+		img[c.ra-4]^=1;
+		assert(!TGLOrphan::verifySite(c,0x15F22,readImg,&img));
+	}
+	// The immediate is a full 32-bit 0x41/0x42: a non-zero upper byte
+	// (e.g. 0x141) is a different instruction stream and refuses.
+	for (unsigned b=2;b<5;++b) {
+		img[SiteCalls[2].ra-10+b]=1;
+		assert(!TGLOrphan::verifySite(SiteCalls[2],0x15E90,readImg,&img));
+		img[SiteCalls[2].ra-10+b]=0;
+	}
+	// A byte that cannot be read refuses, even when the value left in the
+	// output would have matched.
+	struct Failing { std::array<uint8_t,0x70000> *img;uint64_t failAt; };
+	auto failingRead=[](void *ctx,uint64_t off,uint8_t &v)->bool{
+		auto *f=static_cast<Failing *>(ctx);v=f->img->at(off);return off!=f->failAt;};
+	for (const auto &c:SiteCalls) for (uint32_t back=1;back<=10;++back) {
+		Failing f {&img,c.ra-back};
+		assert(!TGLOrphan::verifySite(c,0x15E90,failingRead,&f));
+	}
+	for (const auto &c:SiteCalls) assert(TGLOrphan::verifySite(c,0x15E90,readImg,&img));
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
 }

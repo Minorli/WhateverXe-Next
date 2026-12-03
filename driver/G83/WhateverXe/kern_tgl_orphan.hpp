@@ -91,6 +91,13 @@ constexpr SiteCall SiteCalls[] {
  {0x56AD, 0x42}, // IGAccelCLContext::contextStop
  {0x2F25F,0x41}, // IGAccelCommandQueue::commandQueueStop
 };
+// One list of return addresses: the runtime marks (Sites) and the install
+// check (SiteCalls) must name the same sites in the same order.
+constexpr bool sitesAgree(unsigned i=0) {
+ return sizeof(SiteCalls)/sizeof(SiteCalls[0])==SiteCount &&
+  (i>=SiteCount || (Sites[i].ra==SiteCalls[i].ra && sitesAgree(i+1)));
+}
+static_assert(sitesAgree(),"teardown site tables must list the same return addresses");
 inline bool verifySite(const SiteCall &c,uint64_t finishOffset,
  bool (*read8)(void *,uint64_t,uint8_t &),void *ctx) {
  uint8_t op {};
