@@ -5,9 +5,11 @@
 // holding the accelerator lock, and the loop has no terminal state. The rule
 // below only completes the event machine's own bookkeeping for work the reset
 // already destroyed: the same (submitted, completion) pair seen by at least
-// three timeouts over at least ten seconds, a gap of 1..2, the engine ring
-// idle, and no active or pending context owning the index. It never touches a
-// live job and never fabricates GPU execution.
+// three timeouts over at least ten seconds, a positive gap (v10.1), the engine
+// ring idle, and no active or pending context owning the index (or, inside a
+// marked teardown, only the context being destroyed; v10.3). These guards do
+// not prove that the work was destroyed rather than retained in a native
+// queue: see the external review in docs/G83-Storm-Investigation-20261203.md.
 #ifndef kern_tgl_orphan_hpp
 #define kern_tgl_orphan_hpp
 #include <stdint.h>
@@ -29,7 +31,10 @@ struct Table {
  Episode current[Indices];
  Episode log[LogSlots];
 };
-// Reason bits for the last decision (0 = completed).
+// Reason bits for the last decision (0 = completed). UnusableIdx: an
+// event-machine hop (accel, stamps, submitted, slot) was unreadable. Before
+// the external review these cases were reported as NoStreamer, and a ring
+// that was never read (no streamer) was reported as RingBusy.
 enum Reason : uint64_t {
  ArmedOff=1<<0, Young=1<<1, Gap=1<<2, Display=1<<3, Sim=1<<4,
  NoStreamer=1<<5, Owner=1<<6, RingBusy=1<<7, RingUnreadable=1<<8, UnusableIdx=1<<9,
@@ -172,8 +177,8 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   env.u32(slot,done);
  if (!hops) {
   ++t.invalidIdx;
-  t.lastReason=NoStreamer;
-  return {false,NoStreamer};
+  t.lastReason=UnusableIdx;
+  return {false,UnusableIdx};
  }
  t.accelSeen=accel;t.stampsSeen=stamps;t.slotSeen=slot;
  t.lastIdx=static_cast<uint32_t>(idx);
@@ -201,6 +206,8 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  t.typeSeen=type;
  t.lutSeen=(lutOK?1U:0U)|(schedOK?2U:0U)|(streamerOK?4U:0U);
  g.streamer=streamerOK;
+ // Not read is reported as unreadable, never as a busy ring.
+ g.ringUnreadable=true;
  if (g.streamer) {
   // Active/pending contexts exactly as the native timeout obtains them,
   // through the scheduler vtable, but only when that slot is the solved

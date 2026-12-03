@@ -285,6 +285,19 @@ static void production() {
 		auto d = w.storm();
 		assert(!d.complete && w.t.invalidIdx == 3 && w.untouched());
 	}
+	{ // Audit: an unresolved streamer is not a busy ring (the ring was never
+	  // read), and an unreadable event-machine hop is UnusableIdx, not
+	  // NoStreamer (the LUT/streamer were never reached).
+		World w;
+		w.m.put<uint64_t>(w.accel + 0x1250, 0);
+		auto d = w.storm();
+		assert((d.reason & NoStreamer) && (d.reason & RingUnreadable) && !(d.reason & RingBusy));
+		assert(w.t.lastReason == d.reason);
+		World v;
+		v.m.put<uint64_t>(v.stamps + 16 * 8, 0);
+		d = v.storm();
+		assert(d.reason == UnusableIdx && v.t.lastReason == UnusableIdx);
+	}
 	{ // Indices outside the 64-entry stamp set go native without accounting.
 		World w;
 		w.idx = 64;
