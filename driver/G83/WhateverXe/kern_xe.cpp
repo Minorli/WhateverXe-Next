@@ -439,7 +439,7 @@ bool tglOrphanOwns(void *ctx,uint32_t idx) {
 // machine's own bookkeeping (slot = submitted + signalStampUpdate) and returns
 // "no channel" so this cycle ends instead of restarting the channel again.
 // Any missing hop or live owner leaves the native path untouched.
-int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
+void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	if (machine && idx>=0 && idx<static_cast<int>(TGLOrphan::Indices)) {
 		++tglOrphanTable.calls;
 		const uint64_t base=reinterpret_cast<uint64_t>(machine);
@@ -519,20 +519,20 @@ int XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 					reinterpret_cast<void (*)(void *,const uint64_t *)>(tglOrphanSignalUpdate)(
 						reinterpret_cast<void *>(accel),&bits);
 				++tglOrphanTable.completions;
-				return 0;
+				return nullptr;
 			}
 		}
 	}
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
 		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
-	return 0;
+	return nullptr;
 }
 
 // Marks threads that are inside a client-teardown finishEvent. The return
 // address identifies the caller (contextStop / commandQueueStop sites); the
 // event object carries the hardware contexts being destroyed. Purely
 // observational for the timeout decision above; the native call is preserved.
-int XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
+uint64_t XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
 	TGLOrphan::Mark *mine=nullptr;
 	if (tglOrphanAccelBase && event) {
 		const auto ra=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -557,7 +557,7 @@ int XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
 			}
 		}
 	}
-	const int r=(callbackXE && callbackXE->orgTGLOrphanFinish)
+	const uint64_t r=(callbackXE && callbackXE->orgTGLOrphanFinish)
 		? FunctionCast(wrapTGLOrphanFinish,callbackXE->orgTGLOrphanFinish)(machine,event,reason) : 0;
 	if (mine) {
 		mine->event=nullptr;mine->hwctx[0]=mine->hwctx[1]=nullptr;
