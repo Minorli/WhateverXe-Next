@@ -207,6 +207,27 @@ static void guardTable() {
 	assert(!ownerBlocks(false, true));
 }
 
+// Installer anchors: the audited RIP-relative LEAs resolve to the LUTs the
+// decision reads (independent values: anchor audit 2026-11-13 lists the
+// targets 0xa0280 / 0xa0290), and the scheduler load uses accel+0x1250.
+static void anchors() {
+	assert(ripTarget(TimeoutAnchors[0]) == 0xA0280 && Off::LutSCI == 0xA0280);
+	assert(ripTarget(TimeoutAnchors[1]) == 0xA0290 && Off::Lut == 0xA0290);
+	assert(TimeoutAnchors[2].bytes[3] == 0x50 && TimeoutAnchors[2].bytes[4] == 0x12 && Off::AccelScheduler == 0x1250);
+	for (auto &a : TimeoutAnchors) assert(a.offset > TimeoutEntry && a.offset < TimeoutEntry + 0x200);
+	std::vector<uint8_t> image(0x16000);
+	for (auto &a : TimeoutAnchors) memcpy(image.data() + a.offset, a.bytes, a.length);
+	auto read = [&](uint32_t o, uint8_t &b) { if (o >= image.size()) return false; b = image[o]; return true; };
+	assert(anchorsMatch(read));
+	for (auto &a : TimeoutAnchors)
+		for (unsigned i = 0; i < a.length; ++i) {  // any drifted byte refuses installation
+			image[a.offset + i] ^= 1;
+			assert(!anchorsMatch(read));
+			image[a.offset + i] ^= 1;
+		}
+	assert(!anchorsMatch([](uint32_t, uint8_t &) { return false; }));
+}
+
 // Production decision against the modelled object graph.
 static void production() {
 	{ // Positive storm case: settles only on the third timeout after >= 10 s.
@@ -417,6 +438,7 @@ static void teardown() {
 int main() {
 	episodes();
 	guardTable();
+	anchors();
 	production();
 	races();
 	teardown();

@@ -13164,6 +13164,10 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				orphanOK=size>0xA02D0 && stampUpdate==address+0x2AB4E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,orphanTimeout,address,size)==address+0x15F22 &&
 					!memcmp(reinterpret_cast<void *>(address+0x15F22),orphanHead,sizeof(orphanHead)) &&
+					// The LUT and scheduler offsets the decision reads are the ones
+					// this eventTimeout body uses; a drifted body means no install.
+					TGLOrphan::anchorsMatch([address](uint32_t offset,uint8_t &b) {
+						b=*reinterpret_cast<const uint8_t *>(address+offset);return true;}) &&
 					patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15E90 &&
 					!memcmp(reinterpret_cast<void *>(address+0x15E90),finishHead,sizeof(finishHead));
 				patcher.clearError();

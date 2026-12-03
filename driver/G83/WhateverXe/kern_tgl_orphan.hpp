@@ -133,6 +133,30 @@ constexpr uint64_t LutSCI=0xA0280,Lut=0xA0290,SchedStreamers=0xCA0,SchedActiveSl
 constexpr uint64_t StreamerBar=0x50,BarTail=0x30,BarHead=0x34,ContextChannel=0xB8,ChannelIndex=0x20;
 constexpr uint64_t FlagSim=0x20,FlagSCI=0x18000;
 }
+// Code anchors inside eventTimeout that tie the constants above to the
+// binary (validation/upstream-109-anchor-audit-20261113.json): the two LUT
+// LEAs are RIP-relative inside the kext, so the kext loader does not relocate
+// their displacements and the bytes are compared literally.
+struct Anchor { uint32_t offset; uint8_t bytes[7]; uint8_t length; };
+constexpr uint32_t TimeoutEntry=0x15F22;
+constexpr Anchor TimeoutAnchors[] {
+ {0x15F5D,{0x48,0x8D,0x35,0x1C,0xA3,0x08,0x00},7}, // lea LutSCI(%rip),%rsi
+ {0x15F67,{0x48,0x8D,0x1D,0x22,0xA3,0x08,0x00},7}, // lea Lut(%rip),%rbx
+ {0x15F7B,{0x48,0x8B,0xB8,0x50,0x12,0x00,0x00},7}, // mov 0x1250(%rax),%rdi
+};
+inline uint64_t ripTarget(const Anchor &a) {
+ int32_t disp=static_cast<int32_t>(static_cast<uint32_t>(a.bytes[3])|static_cast<uint32_t>(a.bytes[4])<<8|
+  static_cast<uint32_t>(a.bytes[5])<<16|static_cast<uint32_t>(a.bytes[6])<<24);
+ return static_cast<uint64_t>(static_cast<int64_t>(a.offset)+a.length+disp);
+}
+template<class Read> bool anchorsMatch(Read read) {
+ for (auto &a:TimeoutAnchors)
+  for (unsigned i=0;i<a.length;++i) {
+   uint8_t b {};
+   if (!read(a.offset+i,b) || b!=a.bytes[i]) return false;
+  }
+ return true;
+}
 struct Config {
  uint64_t accelBase;   // accelerator kext base (0 = not installed)
  bool killSwitch;      // -wex-no-orphan-complete
