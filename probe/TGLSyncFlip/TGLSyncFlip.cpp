@@ -28,8 +28,17 @@
 using namespace TGLSync;
 
 static const char *pathFb[] {
-	"/System/Library/Extensions/AppleIntelTGLGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelTGLGraphicsFramebuffer"};
-static KernelPatcher::KextInfo kextFb {"com.apple.driver.AppleIntelTGLGraphicsFramebuffer", pathFb, arrsize(pathFb), {}, {},
+	// Tahoe's sealed-system location is used on a stock install. G83 loads
+	// the same Apple binary from the writable kext location, so keep both
+	// paths in the KextInfo match list; the bundle identifier and anchors still
+	// qualify the actual image before any route is installed.
+	"/System/Library/Extensions/AppleIntelTGLGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelTGLGraphicsFramebuffer",
+	"/Library/Extensions/AppleIntelTGLGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelTGLGraphicsFramebuffer"};
+// Loaded: Lilu only creates a kext-load handler when its loadKinfo succeeds
+// or the AlreadyDone path sees the Loaded flag. WhateverXe registers the same
+// framebuffer identifier first on this setup, so this registration can hit
+// AlreadyDone and produce no handler (and therefore no callback) without it.
+static KernelPatcher::KextInfo kextFb {"com.apple.driver.AppleIntelTGLGraphicsFramebuffer", pathFb, arrsize(pathFb), {true}, {},
 	KernelPatcher::KextInfo::Unloaded};
 
 namespace {
@@ -97,16 +106,23 @@ uint64_t wrapSyncPlaneUpdates(uint8_t *plane, bool enable) {
 }
 
 void processFramebuffer(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
-	if (index != kextFb.loadIndex || gStats.state != NotSeen) return;
+	if (gStats.state != NotSeen || index == KernelPatcher::KernelID) return;
+	// The exact-image anchors below are the admission criterion: the three
+	// symbols must resolve at their fixed offsets and the framebuffer bytes
+	// must match the known layout. kextFb.loadIndex is only a diagnostic aid,
+	// because an AuxKC-loaded kext may not resolve one; a non-matching kext
+	// must leave the state untouched so a later load can still be tested.
+	const bool known = index == kextFb.loadIndex;
 	const auto pf = patcher.solveSymbol<mach_vm_address_t>(index, PerformFlipSymbol, address, size);
 	patcher.clearError();
 	const auto cp = patcher.solveSymbol<mach_vm_address_t>(index, ConfigurePlaneSymbol, address, size);
 	patcher.clearError();
 	const auto sp = patcher.solveSymbol<mach_vm_address_t>(index, SyncPlaneUpdatesSymbol, address, size);
 	patcher.clearError();
-	if (!pf || !cp || !sp) { gStats.state = SymbolMissing; return; }
+	if (!pf || !cp || !sp) { if (known) gStats.state = SymbolMissing; return; }
 	if (pf != address + PerformFlipOffset || cp != address + ConfigurePlaneOffset || sp != address + SyncPlaneUpdatesOffset ||
 		!matches(reinterpret_cast<const uint8_t *>(address), size)) {
+		if (!known) return;
 		gStats.state = ShapeMismatch;
 		SYSLOG("tglsync", "framebuffer shape mismatch; not routing");
 		return;
@@ -128,7 +144,13 @@ void pluginStart() {
 	if (!gStats.armed) { gStats.state = Disarmed; return; }
 	uint32_t mode = Off;
 	if (lilu_get_boot_args("tglsyncmode", &mode, sizeof(mode)) && validMode(mode)) gMode.set(mode);
-	lilu.onKextLoadForce(&kextFb, 1, processFramebuffer, nullptr);
+	// Resolve the KextInfo so kextFb.loadIndex is valid, then receive every
+	// kext load through the global callback and filter by index. On G83 the
+	// framebuffer loads from the AuxKC, where Lilu's path-based KextInfo
+	// matching does not deliver the filtered callback (Routed stayed No with
+	// 1.0.3); the global delivery is the pattern WhateverXe itself uses.
+	lilu.onKextLoadForce(&kextFb, 1, nullptr, nullptr);
+	lilu.onKextLoadForce(nullptr, 0, processFramebuffer, nullptr);
 }
 }
 
