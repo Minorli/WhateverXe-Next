@@ -107,5 +107,147 @@ inline uint64_t reason(const Guards &g) {
  return r;
 }
 inline bool complete(const Guards &g) { return reason(g)==0; }
+
+// Exact AppleIntelTGLGraphics 16.0.32 layout consumed by the decision
+// (557756b event-machine fields, 22acd7d accelerator/scheduler hops, dfa1ed6
+// LUT reader). Offsets of the IGAccelEventMachine `machine`:
+namespace Off {
+constexpr uint64_t MachineAccel=0x10,MachineStamps=0x28,MachineSent=0x104,SentStride=24;
+constexpr uint64_t AccelFlags=0x1190,AccelDisplayLo=0x11A0,AccelDisplayHi=0x11A4,AccelScheduler=0x1250;
+constexpr uint64_t LutSCI=0xA0280,Lut=0xA0290,SchedStreamers=0xCA0,SchedActiveSlot=0x198;
+constexpr uint64_t StreamerBar=0x50,BarTail=0x30,BarHead=0x34,ContextChannel=0xB8,ChannelIndex=0x20;
+constexpr uint64_t FlagSim=0x20,FlagSCI=0x18000;
+}
+struct Config {
+ uint64_t accelBase;   // accelerator kext base (0 = not installed)
+ bool killSwitch;      // -wex-no-orphan-complete
+};
+struct Decision { bool complete; uint64_t reason; };
+
+// Owner of `idx` among the native active/pending contexts.
+template<class Env> bool owns(Env &env,void *ctx,uint32_t idx) {
+ if (!ctx) return false;
+ uint64_t ch {};uint32_t si {};
+ return env.u64(reinterpret_cast<uint64_t>(ctx)+Off::ContextChannel,ch) && ch &&
+  env.u32(ch+Off::ChannelIndex,si) && si==idx;
+}
+inline const Mark *markOf(const Marks &marks,void *self) {
+ if (!self) return nullptr;
+ for (auto &m:marks.m)
+  if (__atomic_load_n(&m.thread,__ATOMIC_ACQUIRE)==self) return &m;
+ return nullptr;
+}
+
+// One eventTimeout(machine, idx) evaluation. Env supplies kernel reads
+// (false = unreadable), the clock, the current thread, the native
+// getActiveContexts call, the slot store and signalStampUpdate. Returns
+// complete=true only after it has written the slot and signalled; the caller
+// then returns NULL ("no channel") instead of running the native timeout.
+// complete=false: nothing was written and the native timeout must run.
+template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const Config &c,
+ uint64_t machine,int idx) {
+ if (!machine || idx<0 || idx>=static_cast<int>(Indices)) return {false,0};
+ ++t.calls;
+ uint64_t accel {},stamps {},slot {},flags {};
+ uint32_t sent {},done {};
+ const bool hops=env.u64(machine+Off::MachineAccel,accel) && accel &&
+  env.u64(machine+Off::MachineStamps,stamps) && stamps &&
+  env.u32(machine+Off::MachineSent+static_cast<uint64_t>(idx)*Off::SentStride,sent) &&
+  env.u64(stamps+static_cast<uint64_t>(idx)*8,slot) && slot &&
+  env.u32(slot,done);
+ if (!hops) {
+  ++t.invalidIdx;
+  t.lastReason=NoStreamer;
+  return {false,NoStreamer};
+ }
+ t.accelSeen=accel;t.stampsSeen=stamps;t.slotSeen=slot;
+ t.lastIdx=static_cast<uint32_t>(idx);
+ t.lastSent=sent;t.lastDone=done;
+ observe(t,static_cast<uint32_t>(idx),sent,done,env.now(),MinStuckNs);
+ Guards g {};
+ g.armed=!c.killSwitch && c.accelBase;
+ g.stuck=isLoop(t.current[idx],MinStuckNs);
+ const int32_t gap=static_cast<int32_t>(sent-done);
+ g.gapOK=gap>=1;
+ // Same bypasses as the native timeout: display range and simulation.
+ uint32_t displayLo {},displayHi {};
+ const bool flagsOK=env.u64(accel+Off::AccelFlags,flags);
+ if (env.u32(accel+Off::AccelDisplayLo,displayLo) && env.u32(accel+Off::AccelDisplayHi,displayHi))
+  g.display=static_cast<int32_t>(displayLo)<=idx && idx<=static_cast<int32_t>(displayHi);
+ else g.display=true;
+ g.sim=!flagsOK || (flags&Off::FlagSim);
+ uint64_t sched {},streamer {};
+ uint8_t type {};
+ const uint64_t lut=c.accelBase+((flagsOK&&(flags&Off::FlagSCI))?Off::LutSCI:Off::Lut)+static_cast<uint64_t>(idx);
+ const bool lutOK=flagsOK && env.u8(lut,type);
+ const bool schedOK=lutOK && env.u64(accel+Off::AccelScheduler,sched) && sched;
+ const bool streamerOK=schedOK && type<8 && env.u64(sched+Off::SchedStreamers+8ULL*type,streamer) && streamer;
+ t.schedSeen=sched;t.streamerSeen=streamer;
+ t.typeSeen=type;
+ t.lutSeen=(lutOK?1U:0U)|(schedOK?2U:0U)|(streamerOK?4U:0U);
+ g.streamer=streamerOK;
+ if (g.streamer) {
+  // Active/pending contexts exactly as the native timeout obtains them.
+  uint64_t vt {},fn {};
+  void *active=nullptr,*pending=nullptr;
+  if (env.u64(sched,vt) && vt && env.u64(vt+Off::SchedActiveSlot,fn) && fn)
+   env.activeContexts(fn,sched,static_cast<uint32_t>(type),&active,&pending);
+  // A dying context's own stamp is legitimate to settle: the teardown owns
+  // those buffers and nobody will consume the completion. Only threads
+  // currently inside a marked finishEvent qualify (2026-12-02 16:47
+  // stackspin: the teardown blocked in eventTimeout -> checkForProgress).
+  const Mark *td=markOf(marks,env.thread());
+  g.owner=ownerBlocks(owns(env,active,static_cast<uint32_t>(idx)),dyingContext(td,active))||
+   ownerBlocks(owns(env,pending,static_cast<uint32_t>(idx)),dyingContext(td,pending));
+  uint64_t bar {};
+  if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
+   uint32_t head {},tail {};
+   if (env.u32(bar+Off::BarHead,head) && env.u32(bar+Off::BarTail,tail)) {
+    g.ringIdle=ringIdle(head,tail);
+    g.ringUnreadable=false;
+   } else g.ringUnreadable=true;
+  } else g.ringUnreadable=true;
+ }
+ const uint64_t why=reason(g);
+ t.lastReason=why;
+ t.armed=g.armed;
+ if (why) return {false,why};
+ env.store32(slot,sent);
+ env.signal(accel,1ULL<<static_cast<unsigned>(idx));
+ ++t.completions;
+ return {true,0};
+}
+
+// finishEvent entry: mark the current thread when the caller is one of the
+// teardown sites, recording the hardware contexts the event's owner holds.
+// Returns the claimed mark (released by leave) or nullptr.
+template<class Env> Mark *enter(Env &env,Marks &marks,uint64_t accelBase,uint64_t ra,void *event) {
+ if (!accelBase || !event) return nullptr;
+ const int site=ra>accelBase ? siteIndex(ra-accelBase) : -1;
+ if (site<0) return nullptr;
+ const auto &s=Sites[site];
+ const uint64_t object=reinterpret_cast<uint64_t>(event)-s.eventOffset;
+ void *self=env.thread();
+ if (!self) return nullptr;
+ Mark *mine=nullptr;
+ for (auto &m:marks.m) {
+  void *expected=nullptr;
+  if (__atomic_compare_exchange_n(&m.thread,&expected,self,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {mine=&m;break;}
+ }
+ if (!mine) return nullptr;
+ mine->event=event;
+ for (unsigned i=0;i<2;++i) {
+  uint64_t ctx {};
+  mine->hwctx[i]=nullptr;
+  if (s.hwOffset[i] && env.u64(object+s.hwOffset[i],ctx))
+   mine->hwctx[i]=reinterpret_cast<void *>(ctx);
+ }
+ return mine;
+}
+inline void leave(Mark *mine) {
+ if (!mine) return;
+ mine->event=nullptr;mine->hwctx[0]=mine->hwctx[1]=nullptr;
+ __atomic_store_n(&mine->thread,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
+}
 }
 #endif

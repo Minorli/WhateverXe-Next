@@ -425,13 +425,27 @@ bool tglOrphanU8(uint64_t addr,uint8_t &value) {
 	if (addr<0xffffff0000000000ULL || addr>0xffffffffffffffffULL) return false;
 	value=*reinterpret_cast<volatile uint8_t *>(addr);return true;
 }
-bool tglOrphanOwns(void *ctx,uint32_t idx) {
-	if (!ctx) return false;
-	uint64_t ch {};
-	uint32_t si {};
-	return tglOrphanU64(reinterpret_cast<uint64_t>(ctx)+0xB8,ch) && ch &&
-		tglOrphanU32(ch+0x20,si) && si==idx;
-}
+// Kernel environment of TGLOrphan::evaluate/enter (kern_tgl_orphan.hpp).
+struct TGLOrphanKernel {
+	bool u64(uint64_t a,uint64_t &v) {return tglOrphanU64(a,v);}
+	bool u32(uint64_t a,uint32_t &v) {return tglOrphanU32(a,v);}
+	bool u8(uint64_t a,uint8_t &v) {return tglOrphanU8(a,v);}
+	uint64_t now() {uint64_t ns {};absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;}
+	void *thread() {return current_thread();}
+	void activeContexts(uint64_t fn,uint64_t sched,uint32_t type,void **active,void **pending) {
+		uint64_t busy {};
+		using Active=void (*)(void *,uint32_t,void **,uint64_t *,void **);
+		reinterpret_cast<Active>(fn)(reinterpret_cast<void *>(sched),type,active,&busy,pending);
+	}
+	void store32(uint64_t slot,uint32_t value) {
+		__atomic_store_n(reinterpret_cast<volatile uint32_t *>(slot),value,__ATOMIC_RELEASE);
+	}
+	void signal(uint64_t accel,uint64_t bits) {
+		if (tglOrphanSignalUpdate)
+			reinterpret_cast<void (*)(void *,const uint64_t *)>(tglOrphanSignalUpdate)(
+				reinterpret_cast<void *>(accel),&bits);
+	}
+};
 }
 
 // Observes the native event timeout and, only when every guard proves the
@@ -440,89 +454,10 @@ bool tglOrphanOwns(void *ctx,uint32_t idx) {
 // "no channel" so this cycle ends instead of restarting the channel again.
 // Any missing hop or live owner leaves the native path untouched.
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
-	if (machine && idx>=0 && idx<static_cast<int>(TGLOrphan::Indices)) {
-		++tglOrphanTable.calls;
-		const uint64_t base=reinterpret_cast<uint64_t>(machine);
-		uint64_t accel {},stamps {},slot {},flags {};
-		uint32_t sent {},done {};
-		const bool hops=tglOrphanU64(base+0x10,accel) && accel &&
-			tglOrphanU64(base+0x28,stamps) && stamps &&
-			tglOrphanU32(base+0x104+static_cast<uint64_t>(idx)*24,sent) &&
-			tglOrphanU64(stamps+static_cast<uint64_t>(idx)*8,slot) && slot &&
-			tglOrphanU32(slot,done);
-		if (!hops) {
-			++tglOrphanTable.invalidIdx;
-			tglOrphanTable.lastReason=TGLOrphan::NoStreamer;
-		} else {
-			tglOrphanTable.accelSeen=accel;tglOrphanTable.stampsSeen=stamps;tglOrphanTable.slotSeen=slot;
-			tglOrphanTable.lastIdx=static_cast<uint32_t>(idx);
-			tglOrphanTable.lastSent=sent;tglOrphanTable.lastDone=done;
-			uint64_t nowNs {};absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
-			TGLOrphan::observe(tglOrphanTable,static_cast<uint32_t>(idx),sent,done,nowNs,TGLOrphan::MinStuckNs);
-			TGLOrphan::Guards g {};
-			g.armed=!tglOrphanKillSwitch && tglOrphanAccelBase;
-			g.stuck=TGLOrphan::isLoop(tglOrphanTable.current[idx],TGLOrphan::MinStuckNs);
-			const int32_t gap=static_cast<int32_t>(sent-done);
-			g.gapOK=gap>=1;
-			// Same bypasses as the native timeout: display range and simulation.
-			uint32_t displayLo {},displayHi {};
-			const bool flagsOK=tglOrphanU64(accel+0x1190,flags);
-			if (tglOrphanU32(accel+0x11A0,displayLo) && tglOrphanU32(accel+0x11A4,displayHi)) {
-				g.display=static_cast<int32_t>(displayLo)<=idx && idx<=static_cast<int32_t>(displayHi);
-			} else g.display=true;
-			g.sim=!flagsOK || (flags&0x20);
-			uint64_t sched {},streamer {};
-			uint8_t type {};
-			const uint64_t lut=tglOrphanAccelBase+((flagsOK&&(flags&0x18000))?0xA0280ULL:0xA0290ULL)+static_cast<uint64_t>(idx);
-			const bool lutOK=flagsOK && tglOrphanU8(lut,type);
-			const bool schedOK=lutOK && tglOrphanU64(accel+0x1250,sched) && sched;
-			const bool streamerOK=schedOK && type<8 && tglOrphanU64(sched+0xCA0+8ULL*type,streamer) && streamer;
-			tglOrphanTable.schedSeen=sched;tglOrphanTable.streamerSeen=streamer;
-			tglOrphanTable.typeSeen=type;
-			tglOrphanTable.lutSeen=(lutOK?1U:0U)|(schedOK?2U:0U)|(streamerOK?4U:0U);
-			g.streamer=streamerOK;
-			if (g.streamer) {
-				// Active/pending contexts exactly as the native timeout obtains them.
-				uint64_t vt {},fn {};
-				void *active=nullptr,*pending=nullptr;uint64_t busy {};
-				using Active=void (*)(void *,uint32_t,void **,uint64_t *,void **);
-				if (tglOrphanU64(sched,vt) && vt && tglOrphanU64(vt+0x198,fn) && fn)
-					reinterpret_cast<Active>(fn)(reinterpret_cast<void *>(sched),
-						static_cast<uint32_t>(type),&active,&busy,&pending);
-				// A dying context's own stamp is legitimate to settle: the
-				// teardown owns those buffers and nobody will consume the
-				// completion. Only threads currently inside a marked
-				// finishEvent qualify (2026-12-02 16:47 stackspin: the
-				// teardown blocked in eventTimeout -> checkForProgress).
-				const TGLOrphan::Mark *td=nullptr;
-				void *self=current_thread();
-				if (self) for (auto &m:tglOrphanMarks.m)
-					if (__atomic_load_n(&m.thread,__ATOMIC_ACQUIRE)==self) {td=&m;break;}
-				g.owner=TGLOrphan::ownerBlocks(tglOrphanOwns(active,static_cast<uint32_t>(idx)),TGLOrphan::dyingContext(td,active))||
-					TGLOrphan::ownerBlocks(tglOrphanOwns(pending,static_cast<uint32_t>(idx)),TGLOrphan::dyingContext(td,pending));
-				uint64_t bar {};
-				if (tglOrphanU64(streamer+0x50,bar) && bar) {
-					uint32_t head {},tail {};
-					if (tglOrphanU32(bar+0x34,head) && tglOrphanU32(bar+0x30,tail)) {
-						g.ringIdle=TGLOrphan::ringIdle(head,tail);
-						g.ringUnreadable=false;
-					} else g.ringUnreadable=true;
-				} else g.ringUnreadable=true;
-			}
-			const uint64_t why=TGLOrphan::reason(g);
-			tglOrphanTable.lastReason=why;
-			tglOrphanTable.armed=g.armed;
-			if (why==0) {
-				__atomic_store_n(reinterpret_cast<volatile uint32_t *>(slot),sent,__ATOMIC_RELEASE);
-				uint64_t bits=1ULL<<static_cast<unsigned>(idx);
-				if (tglOrphanSignalUpdate)
-					reinterpret_cast<void (*)(void *,const uint64_t *)>(tglOrphanSignalUpdate)(
-						reinterpret_cast<void *>(accel),&bits);
-				++tglOrphanTable.completions;
-				return nullptr;
-			}
-		}
-	}
+	TGLOrphanKernel env;
+	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch};
+	if (TGLOrphan::evaluate(env,tglOrphanTable,tglOrphanMarks,config,reinterpret_cast<uint64_t>(machine),idx).complete)
+		return nullptr;
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
 		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
 	return nullptr;
@@ -533,36 +468,12 @@ void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 // event object carries the hardware contexts being destroyed. Purely
 // observational for the timeout decision above; the native call is preserved.
 uint64_t XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
-	TGLOrphan::Mark *mine=nullptr;
-	if (tglOrphanAccelBase && event) {
-		const auto ra=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-		const int site=ra>tglOrphanAccelBase ? TGLOrphan::siteIndex(ra-tglOrphanAccelBase) : -1;
-		if (site>=0) {
-			const auto &s=TGLOrphan::Sites[site];
-			const auto object=reinterpret_cast<uint8_t *>(event)-s.eventOffset;
-			void *self=current_thread();
-			for (auto &m:tglOrphanMarks.m) {
-				void *expected=nullptr;
-				if (self && __atomic_compare_exchange_n(&m.thread,&expected,self,false,
-					__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {mine=&m;break;}
-			}
-			if (mine) {
-				mine->event=event;
-				for (unsigned i=0;i<2;++i) {
-					uint64_t ctx {};
-					mine->hwctx[i]=nullptr;
-					if (s.hwOffset[i] && tglOrphanU64(reinterpret_cast<uint64_t>(object)+s.hwOffset[i],ctx))
-						mine->hwctx[i]=reinterpret_cast<void *>(ctx);
-				}
-			}
-		}
-	}
+	TGLOrphanKernel env;
+	TGLOrphan::Mark *mine=TGLOrphan::enter(env,tglOrphanMarks,tglOrphanAccelBase,
+		reinterpret_cast<uintptr_t>(__builtin_return_address(0)),event);
 	const uint64_t r=(callbackXE && callbackXE->orgTGLOrphanFinish)
 		? FunctionCast(wrapTGLOrphanFinish,callbackXE->orgTGLOrphanFinish)(machine,event,reason) : 0;
-	if (mine) {
-		mine->event=nullptr;mine->hwctx[0]=mine->hwctx[1]=nullptr;
-		__atomic_store_n(&mine->thread,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
-	}
+	TGLOrphan::leave(mine);
 	return r;
 }
 

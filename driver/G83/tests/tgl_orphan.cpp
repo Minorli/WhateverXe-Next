@@ -1,13 +1,120 @@
 // CPU-only tests: clang++ -std=c++14 -fsanitize=address,undefined tests/tgl_orphan.cpp
+//
+// Contract (kern_tgl_orphan.hpp, docs/G83-Storm-Investigation-20261203.md §6):
+// eventTimeout(machine, idx) may settle the event machine's own stamp slot
+// (slot = submitted, signalStampUpdate(1<<idx), return NULL) only when every
+// guard holds; otherwise nothing is written and the native timeout runs.
+// Tested path: TGLOrphan::evaluate / enter / leave, the production decision
+// called by XE::wrapTGLOrphanTimeout / wrapTGLOrphanFinish, against a model of
+// the exact 16.0.32 object layout with fake kernel addresses (reads outside a
+// modelled region fail, as the kernel reader rejects them).
+// Limits: the native getActiveContexts, signalStampUpdate, IOAccel locking,
+// return-address capture and every hardware effect are modelled. Passing
+// these cases does not establish that a settled stamp's work was destroyed on
+// real hardware; that needs a live storm with TGLOrphanLive/TGLRecoveryLive.
 #include "../WhateverXe/kern_tgl_orphan.hpp"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 using namespace TGLOrphan;
 
 static constexpr uint64_t MinNs = 10000000000ULL; // 10 s, as in the reference logic
+static constexpr uint64_t S = 1000000000ULL;
 
-int main() {
+namespace {
+struct Region { uint64_t base; std::vector<uint8_t> bytes; };
+struct Model {
+	std::vector<Region> regions;
+	uint64_t clock {}, activeFn {}, activeCalls {};
+	void *self {}, *active {}, *pending {};
+	std::vector<std::pair<uint64_t,uint64_t>> signals;
+	unsigned stores {};
+	uint8_t *at(uint64_t a, size_t n) {
+		for (auto &r : regions)
+			if (a >= r.base && a + n <= r.base + r.bytes.size()) return r.bytes.data() + (a - r.base);
+		return nullptr;
+	}
+	uint64_t add(uint64_t base, size_t size) { regions.push_back({base, std::vector<uint8_t>(size)}); return base; }
+	template<typename T> void put(uint64_t a, T v) { auto p = at(a, sizeof(T)); assert(p); memcpy(p, &v, sizeof(T)); }
+	template<typename T> T get(uint64_t a) { T v {}; auto p = at(a, sizeof(T)); assert(p); memcpy(&v, p, sizeof(T)); return v; }
+	template<typename T> bool rd(uint64_t a, T &v) { auto p = at(a, sizeof(T)); if (!p) return false; memcpy(&v, p, sizeof(T)); return true; }
+	// Env interface used by the production template.
+	bool u64(uint64_t a, uint64_t &v) { return rd(a, v); }
+	bool u32(uint64_t a, uint32_t &v) { return rd(a, v); }
+	bool u8(uint64_t a, uint8_t &v) { return rd(a, v); }
+	uint64_t now() { return clock; }
+	void *thread() { return self; }
+	void activeContexts(uint64_t fn, uint64_t, uint32_t, void **a, void **p) {
+		++activeCalls;
+		if (fn != activeFn) return; // a different routine reports nothing
+		*a = active; *p = pending;
+	}
+	void store32(uint64_t a, uint32_t v) { ++stores; put<uint32_t>(a, v); }
+	void signal(uint64_t accel, uint64_t bits) { signals.push_back({accel, bits}); }
+};
+
+// One storm-shaped world: render index 16 stuck at submitted 100 / completed 97,
+// LUT engine 0, ring idle, no owner on the hardware ports.
+struct World {
+	Model m;
+	Table t {};
+	Marks marks {};
+	Config c {};
+	uint64_t base = 0xffffff7f80000000ULL;
+	uint64_t machine, accel, stamps, slot, sched, vt, streamer, bar, ctxA, ctxB, chA, chB;
+	int idx = 16;
+	int thread1 = 0, thread2 = 0;
+	World() {
+		m.add(base + Off::LutSCI, 0x60);
+		machine = m.add(0xffffff8000100000ULL, 0x104 + 64 * 24);
+		accel = m.add(0xffffff8000200000ULL, 0x1300);
+		stamps = m.add(0xffffff8000300000ULL, 64 * 8);
+		slot = m.add(0xffffff8000400000ULL, 8);
+		sched = m.add(0xffffff8000500000ULL, 0xD00);
+		vt = m.add(0xffffff8000600000ULL, 0x200);
+		streamer = m.add(0xffffff8000700000ULL, 0x60);
+		bar = m.add(0xffffff8000800000ULL, 0x40);
+		ctxA = m.add(0xffffff8000900000ULL, 0x100);
+		ctxB = m.add(0xffffff8000a00000ULL, 0x100);
+		chA = m.add(0xffffff8000b00000ULL, 0x40);
+		chB = m.add(0xffffff8000c00000ULL, 0x40);
+		m.put(machine + 0x10, accel);
+		m.put(machine + 0x28, stamps);
+		m.put<uint32_t>(machine + 0x104 + idx * 24, 100);
+		m.put(stamps + idx * 8, slot);
+		m.put<uint32_t>(slot, 97);
+		m.put<uint64_t>(accel + 0x1190, 0);          // no SCI, no simulation
+		m.put<uint32_t>(accel + 0x11A0, 0);          // display stamps 0..3
+		m.put<uint32_t>(accel + 0x11A4, 3);
+		m.put(accel + 0x1250, sched);
+		m.put<uint8_t>(base + Off::Lut + idx, 0);    // render engine
+		m.put<uint8_t>(base + Off::LutSCI + idx, 5); // differs, to see the LUT choice
+		m.put(sched, vt);
+		m.activeFn = 0xffffff7f80038000ULL;          // the routine at vtable+0x198
+		m.put(vt + 0x198, m.activeFn);
+		m.put(sched + 0xCA0, streamer);
+		m.put(streamer + 0x50, bar);
+		m.put<uint32_t>(bar + 0x34, 0x2a0);          // head == tail: idle
+		m.put<uint32_t>(bar + 0x30, 0x2a0);
+		m.put(ctxA + 0xB8, chA);
+		m.put(ctxB + 0xB8, chB);
+		m.put<uint32_t>(chA + 0x20, 40);             // other contexts' stamps
+		m.put<uint32_t>(chB + 0x20, 41);
+		m.active = reinterpret_cast<void *>(ctxA);
+		m.self = &thread1;
+		c = {base, false};
+	}
+	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluate(m, t, marks, c, machine, idx); }
+	// Three timeouts over 12 s: the third is the first eligible evaluation.
+	Decision storm() { at(0); at(6); return at(12); }
+	// store32 is the only write path of the decision.
+	bool untouched() { return m.signals.empty() && m.stores == 0; }
+};
+}
+
+static void episodes() {
 	Table t {};
 	// First observation starts an episode.
 	assert(observe(t, 10, 3830, 3829, 0, MinNs) == 1);
@@ -23,8 +130,6 @@ int main() {
 	assert(t.log[0].idx == 10 && t.log[0].sent == 3830 && t.log[0].done == 3829);
 	assert(t.log[0].timeouts == 3);
 	// A short episode is logged but not counted as a loop.
-	t.logNext = 0;
-	t.loops = 0;
 	Table u {};
 	assert(observe(u, 3, 5, 5, 0, MinNs) == 1);
 	assert(observe(u, 3, 6, 5, 100, MinNs) == 1);
@@ -51,47 +156,196 @@ int main() {
 	assert(isLoop(e, MinNs));
 	e.timeouts = 2;
 	assert(!isLoop(e, MinNs));
+}
+
+static void guardTable() {
 	// Guards: the completion requires every condition; each violation maps to
 	// its own reason bit and never completes.
 	Guards g {};
 	assert(!complete(g));
-	assert(reason(g)!=0);
-	g.armed=g.stuck=g.gapOK=g.streamer=g.ringIdle=true;
-	assert(complete(g) && reason(g)==0);
-	auto fails=[&](auto set,uint64_t bit){ Guards x=g;set(x);return reason(x)==bit && !complete(x); };
-	assert(fails([](Guards &x){x.armed=false;},ArmedOff));
-	assert(fails([](Guards &x){x.stuck=false;},Young));
-	assert(fails([](Guards &x){x.gapOK=false;},Gap));
-	assert(fails([](Guards &x){x.display=true;},Display));
-	assert(fails([](Guards &x){x.sim=true;},Sim));
-	assert(fails([](Guards &x){x.streamer=false;},NoStreamer));
-	assert(fails([](Guards &x){x.owner=true;},Owner));
-	assert(fails([](Guards &x){x.ringIdle=false;},RingBusy));
-	assert(fails([](Guards &x){x.ringUnreadable=true;},RingUnreadable));
+	assert(reason(g) != 0);
+	g.armed = g.stuck = g.gapOK = g.streamer = g.ringIdle = true;
+	assert(complete(g) && reason(g) == 0);
+	auto fails = [&](auto set, uint64_t bit) { Guards x = g; set(x); return reason(x) == bit && !complete(x); };
+	assert(fails([](Guards &x) { x.armed = false; }, ArmedOff));
+	assert(fails([](Guards &x) { x.stuck = false; }, Young));
+	assert(fails([](Guards &x) { x.gapOK = false; }, Gap));
+	assert(fails([](Guards &x) { x.display = true; }, Display));
+	assert(fails([](Guards &x) { x.sim = true; }, Sim));
+	assert(fails([](Guards &x) { x.streamer = false; }, NoStreamer));
+	assert(fails([](Guards &x) { x.owner = true; }, Owner));
+	assert(fails([](Guards &x) { x.ringIdle = false; }, RingBusy));
+	assert(fails([](Guards &x) { x.ringUnreadable = true; }, RingUnreadable));
 	// Ring idle matches the native masked comparison.
-	assert(ringIdle(0x2a0,0x2a0));
-	assert(ringIdle(0x2000,0x2000));
-	assert(!ringIdle(0x1000,0x2a0));
-	assert(!ringIdle(0x2a4,0x2a0));
-	assert(ringIdle(0x2a2,0x2a4));      // low bits masked, same offset
+	assert(ringIdle(0x2a0, 0x2a0));
+	assert(ringIdle(0x2000, 0x2000));
+	assert(!ringIdle(0x1000, 0x2a0));
+	assert(!ringIdle(0x2a4, 0x2a0));
+	assert(ringIdle(0x2a2, 0x2a4));      // low bits masked, same offset
 	// Teardown sites: the three verified callers and their context offsets.
-	assert(siteIndex(0x6956F)==0 && siteIndex(0x56AD)==1 && siteIndex(0x2F25F)==2);
-	assert(siteIndex(0x6956E)==-1 && siteIndex(0)==-1);
-	assert(Sites[0].hwOffset[0]==0x1298 && Sites[1].hwOffset[0]==0x1128);
-	assert(Sites[2].hwOffset[0]==0x6A8 && Sites[2].hwOffset[1]==0x6B0);
+	assert(siteIndex(0x6956F) == 0 && siteIndex(0x56AD) == 1 && siteIndex(0x2F25F) == 2);
+	assert(siteIndex(0x6956E) == -1 && siteIndex(0) == -1);
+	assert(Sites[0].hwOffset[0] == 0x1298 && Sites[1].hwOffset[0] == 0x1128);
+	assert(Sites[2].hwOffset[0] == 0x6A8 && Sites[2].hwOffset[1] == 0x6B0);
 	// A teardown mark only excuses the contexts it is destroying.
 	Mark mark {};
-	int dummy1=0,dummy2=0;
-	mark.hwctx[0]=&dummy1;mark.hwctx[1]=nullptr;
-	assert(dyingContext(&mark,&dummy1));
-	assert(!dyingContext(&mark,&dummy2));
-	assert(!dyingContext(nullptr,&dummy1));
-	assert(!dyingContext(&mark,nullptr));
+	int dummy1 = 0, dummy2 = 0;
+	mark.hwctx[0] = &dummy1; mark.hwctx[1] = nullptr;
+	assert(dyingContext(&mark, &dummy1));
+	assert(!dyingContext(&mark, &dummy2));
+	assert(!dyingContext(nullptr, &dummy1));
+	assert(!dyingContext(&mark, nullptr));
 	// Owner blocks unless the owning context is the one being torn down.
-	assert(ownerBlocks(true,false));
-	assert(!ownerBlocks(true,true));
-	assert(!ownerBlocks(false,false));
-	assert(!ownerBlocks(false,true));
+	assert(ownerBlocks(true, false));
+	assert(!ownerBlocks(true, true));
+	assert(!ownerBlocks(false, false));
+	assert(!ownerBlocks(false, true));
+}
+
+// Production decision against the modelled object graph.
+static void production() {
+	{ // Positive storm case: settles only on the third timeout after >= 10 s.
+		World w;
+		auto d = w.at(0);
+		assert(!d.complete && (d.reason & Young) && w.untouched());
+		d = w.at(6);
+		assert(!d.complete && (d.reason & Young) && w.untouched());
+		d = w.at(12);
+		assert(d.complete && d.reason == 0);
+		assert(w.m.get<uint32_t>(w.slot) == 100);
+		assert(w.m.signals.size() == 1 && w.m.signals[0].first == w.accel && w.m.signals[0].second == (1ULL << 16));
+		assert(w.t.completions == 1 && w.t.lastReason == 0);
+	}
+	{ // Three timeouts inside 10 s are not enough.
+		World w;
+		w.at(0); w.at(4);
+		auto d = w.at(9);
+		assert(!d.complete && d.reason == Young && w.untouched());
+	}
+	{ // A moving completion is a new episode, not a loop.
+		World w;
+		w.at(0); w.at(6);
+		w.m.put<uint32_t>(w.slot, 98);
+		auto d = w.at(12);
+		assert(!d.complete && (d.reason & Young));
+		assert(w.m.get<uint32_t>(w.slot) == 98 && w.m.signals.empty());
+	}
+	// Each guard reached through the production path; nothing is written.
+	auto blocked = [](void (*set)(World &), uint64_t bit) {
+		World w; set(w);
+		auto d = w.storm();
+		return !d.complete && (d.reason & bit) && w.untouched() && w.t.completions == 0;
+	};
+	assert(blocked([](World &w) { w.c.killSwitch = true; }, ArmedOff));
+	assert(blocked([](World &w) { w.c.accelBase = 0; }, ArmedOff));
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.slot, 100); }, Gap));
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.slot, 101); }, Gap));
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.accel + 0x11A4, 16); }, Display));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.accel + 0x1190, 0x20); }, Sim));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.accel + 0x1250, 0); }, NoStreamer));
+	assert(blocked([](World &w) { w.m.put<uint8_t>(w.base + Off::Lut + 16, 8); }, NoStreamer));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.sched + 0xCA0, 0); }, NoStreamer));
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.chA + 0x20, 16); }, Owner));
+	assert(blocked([](World &w) { w.m.pending = reinterpret_cast<void *>(w.ctxB); w.m.put<uint32_t>(w.chB + 0x20, 16); }, Owner));
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.bar + 0x34, 0x1000); }, RingBusy));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.streamer + 0x50, 0); }, RingUnreadable));
+	{ // The SCI flag selects the SCI LUT: engine byte 5 resolves streamer slot 5.
+		World w;
+		w.m.put<uint64_t>(w.accel + 0x1190, 0x8000);
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & NoStreamer) && w.t.typeSeen == 5);
+		w.m.put(w.sched + 0xCA0 + 8 * 5, w.streamer);
+		d = w.at(13);
+		assert(d.complete);
+	}
+	{ // Unreadable event-machine hops never reach a decision.
+		World w;
+		w.m.put<uint64_t>(w.stamps + 16 * 8, 0);
+		auto d = w.storm();
+		assert(!d.complete && w.t.invalidIdx == 3 && w.untouched());
+	}
+	{ // Indices outside the 64-entry stamp set go native without accounting.
+		World w;
+		w.idx = 64;
+		assert(!w.at(0).complete && w.t.calls == 0);
+		w.idx = -1;
+		assert(!w.at(0).complete && w.t.calls == 0);
+	}
+}
+
+static void teardown() {
+	{ // The marked teardown thread may settle the stamp of the context it destroys.
+		World w;
+		w.m.put<uint32_t>(w.chA + 0x20, 16);           // active context owns idx 16
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);              // GL contextStop holds ctxA
+		void *event = reinterpret_cast<void *>(object + 0x5D0);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, event);
+		assert(mine && mine->thread == &w.thread1 && mine->hwctx[0] == reinterpret_cast<void *>(w.ctxA));
+		auto d = w.storm();
+		assert(d.complete && w.m.get<uint32_t>(w.slot) == 100);
+		leave(mine);
+		assert(w.marks.m[0].thread == nullptr && w.marks.m[0].hwctx[0] == nullptr);
+	}
+	{ // Another thread gains nothing from someone else's mark.
+		World w;
+		w.m.put<uint32_t>(w.chA + 0x20, 16);
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		assert(mine);
+		w.m.self = &w.thread2;
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & Owner) && w.untouched());
+		w.m.self = &w.thread1;
+		leave(mine);
+	}
+	{ // The teardown excuses only its own contexts, not another owner.
+		World w;
+		w.m.put<uint32_t>(w.chA + 0x20, 16);
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxB);              // destroying B, A owns idx
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & Owner) && w.untouched());
+		leave(mine);
+	}
+	{ // Command-queue site: both hardware-context slots are captured.
+		World w;
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x800);
+		w.m.put(object + 0x6A8, w.ctxA);
+		w.m.put(object + 0x6B0, w.ctxB);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x2F25F, reinterpret_cast<void *>(object + 0x5C8));
+		assert(mine && mine->hwctx[0] == reinterpret_cast<void *>(w.ctxA) && mine->hwctx[1] == reinterpret_cast<void *>(w.ctxB));
+		leave(mine);
+	}
+	{ // Non-teardown callers, a missing base and a full table leave no mark.
+		World w;
+		int ev = 0;
+		assert(!enter(w.m, w.marks, w.base, w.base + 0x6956E, &ev));
+		assert(!enter(w.m, w.marks, w.base, w.base - 1, &ev));
+		assert(!enter(w.m, w.marks, 0, w.base + 0x6956F, &ev));
+		assert(!enter(w.m, w.marks, w.base, w.base + 0x6956F, nullptr));
+		int threads[17] {};
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		Mark *held[16] {};
+		for (unsigned i = 0; i < 16; ++i) {
+			w.m.self = &threads[i];
+			held[i] = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+			assert(held[i]);
+		}
+		w.m.self = &threads[16];
+		assert(!enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0)));
+		for (auto *h : held) leave(h);
+		assert(enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0)));
+	}
+}
+
+int main() {
+	episodes();
+	guardTable();
+	production();
+	teardown();
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
 }
