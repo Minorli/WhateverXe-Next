@@ -44,6 +44,29 @@ static NSDictionary *probeSummary(id raw) {
         result[key]=[probe[key] isKindOfClass:[NSNumber class]]?probe[key]:[NSNull null];
     return result;
 }
+// Display-trace events published by -wex-display-trace: TGLTime*/TGLTrace*/
+// TGLEvent*/TGLWEGFB* hold nanosecond timestamps per stage so a wake timeline
+// can be reconstructed offline (training begin/end, link status, FB enable).
+static NSDictionary *traceProperties(io_registry_entry_t root) {
+    // The trace keys live on the true registry root; a path-derived root
+    // ("IOService:/") returns a shallow 20-property view. Use the root entry.
+    (void)root;
+    io_registry_entry_t real=IORegistryGetRootEntry(kIOMainPortDefault);
+    if(!real)return @{};
+    CFMutableDictionaryRef props=NULL;
+    const kern_return_t kr=IORegistryEntryCreateCFProperties(real,&props,kCFAllocatorDefault,0);
+    IOObjectRelease(real);
+    if(kr!=kIOReturnSuccess||!props)return @{};
+    NSDictionary *all=(__bridge_transfer NSDictionary *)props;
+    NSMutableDictionary *filtered=[NSMutableDictionary new];
+    for(NSString *key in all) {
+        if(![key isKindOfClass:[NSString class]])continue;
+        if([key hasPrefix:@"TGLTime"]||[key hasPrefix:@"TGLTrace"]||
+           [key hasPrefix:@"TGLEvent"]||[key hasPrefix:@"TGLWEGFB"])
+            filtered[key]=all[key];
+    }
+    return filtered;
+}
 static int displayCapture(io_registry_entry_t root,NSString *directory,int seconds,bool probeMode=false) {
     mach_timebase_info_data_t timebase{};mach_timebase_info(&timebase);
     uint64_t previousSequence=0;double previousTime=0;
@@ -80,6 +103,8 @@ static int displayCapture(io_registry_entry_t root,NSString *directory,int secon
                 @"TGLCCSAlignmentReady",@"TGLCCSAlignmentLive",@"TGLIOSurfaceCCSPolicyReady",
                 @"TGLIOSurfaceCCSAtStart",@"TGLNoPOSHReady",@"TGLNoPOSHLive",@"TGLGpuRecReady",@"TGLGpuRecLive"];
             for(NSString *key in keys) {id value=registryValue(root,key);if(value)snapshot[key]=value;}
+            NSDictionary *trace=traceProperties(root);
+            if(trace.count)snapshot[@"trace"]=trace;
             NSMutableDictionary *summary=[@{@"unix_seconds":@(now),@"uptime_seconds":@(uptime),
                 @"publication":snapshot[@"publication"],@"ack_bit31_count":snapshot[@"TGLStreamErrorCount"]?:[NSNull null],
                 @"ack_records":[NSNull null],@"ack_counts":[NSNull null]} mutableCopy];
@@ -247,6 +272,8 @@ int main(int argc,char **argv) {
                     CFTypeRef value=IORegistryEntryCreateCFProperty(root,key,kCFAllocatorDefault,0);
                     if(value)snapshot[(__bridge NSString *)key]=CFBridgingRelease(value);
                 }
+                NSDictionary *trace=traceProperties(root);
+                if(trace.count)snapshot[@"trace"]=trace;
                 snapshot[@"capture_unix_seconds"]=@([NSDate date].timeIntervalSince1970);
                 bool readable=false;
                 NSSet<NSString *> *reports=gpuReports(readable,reportDirectories);
