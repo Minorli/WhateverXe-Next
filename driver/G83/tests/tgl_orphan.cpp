@@ -539,6 +539,137 @@ static void teardown() {
 	}
 }
 
+
+// Round 3: every completion is attributed (storm vs teardown, and the port of
+// the dying owner), and the slot is re-read for 60 s afterwards. A later
+// value below the written one is the hardware signal that settled work was
+// retained and executed (the B-class verdict's "re-executed" criterion).
+static void settled() {
+	{ // Storm completion: attributed to B, no regression while the slot holds.
+		World w;
+		assert(w.storm().complete);
+		assert(w.t.completions == 1 && w.t.stormCompletions == 1 && w.t.teardownCompletions == 0);
+		const Settled &r = w.t.settled[0];
+		assert(w.t.settledNext == 1 && r.ns == 12 * S && r.idx == 16 && r.written == 100 && r.doneBefore == 97);
+		assert(r.kind == KindStorm && r.slot == w.slot && r.stamps == w.stamps && r.lowest == 100);
+		w.m.clock = 20 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(r.samples >= 1 && !r.regressed && !w.t.regressions && w.t.samples >= 1);
+		// The GPU later writes older stamps: retained work executed.
+		w.m.put<uint32_t>(w.slot, 98);
+		w.m.clock = 25 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(r.regressed == 1 && r.firstRegressionNs == 25 * S && r.lowest == 98 && w.t.regressions == 1);
+		w.m.put<uint32_t>(w.slot, 99);
+		w.m.clock = 26 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(r.regressed == 2 && r.firstRegressionNs == 25 * S && r.lowest == 98 && w.t.regressions == 1);
+		// The timeout path samples too (under its own gate acquisition).
+		w.m.put<uint32_t>(w.slot, 97);
+		w.m.clock = 27 * S;
+		evaluateExclusive(w.m, w.gate, w.t, w.marks, w.c, w.machine, 5);
+		assert(r.regressed == 3 && r.lowest == 97 && w.t.regressions == 1);
+		// A busy gate skips the sample, never waits.
+		const uint64_t before = w.t.samples;
+		w.gate.busy = 1;
+		w.m.clock = 28 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(w.t.samples == before && w.gate.busy == 1);
+		w.gate.busy = 0;
+		// Window over: the record stops sampling and later values are ignored.
+		w.m.put<uint32_t>(w.slot, 90);
+		w.m.clock = (12 + 61) * S;
+		evaluateExclusive(w.m, w.gate, w.t, w.marks, w.c, w.machine, 5);
+		assert(r.slot == 0 && r.regressed == 3 && r.lowest == 97);
+	}
+	{ // Nothing settled: the finishEvent path does not touch the gate.
+		World w;
+		w.gate.busy = 1;
+		w.m.clock = 5 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(w.gate.busy == 1 && !w.t.samples);
+	}
+	{ // The index was reused or reset (submitted count fell below the written
+	  // stamp): the record ends without counting the new owner's low values.
+		World w;
+		assert(w.storm().complete);
+		w.m.put<uint32_t>(w.machine + 0x104 + 16 * 24, 3);
+		w.m.put<uint32_t>(w.slot, 1);
+		w.m.clock = 20 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(w.t.settled[0].slot == 0 && !w.t.settled[0].regressed && !w.t.regressions);
+	}
+	{ // A different slot pointer for the index also ends the record.
+		World w;
+		assert(w.storm().complete);
+		uint64_t other = w.m.add(0xffffff8000e00000ULL, 8);
+		w.m.put(w.stamps + 16 * 8, other);
+		w.m.clock = 20 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(w.t.settled[0].slot == 0 && !w.t.regressions);
+	}
+	{ // Another event machine (different stamp table) leaves the record alone.
+		World w;
+		assert(w.storm().complete);
+		uint64_t m2 = w.m.add(0xffffff8000f00000ULL, 0x104 + 64 * 24);
+		uint64_t s2 = w.m.add(0xffffff8001000000ULL, 64 * 8);
+		w.m.put(m2 + 0x28, s2);
+		w.m.put<uint32_t>(w.slot, 50);
+		const uint32_t seen = w.t.settled[0].samples;    // the completing call sampled once
+		w.m.clock = 20 * S;
+		sampleExclusive(w.m, w.gate, w.t, m2);
+		assert(w.t.settled[0].slot == w.slot && w.t.settled[0].samples == seen && !w.t.regressions);
+	}
+	{ // Stamps compare modulo 2^32: a forward wrap is not a regression.
+		World w;
+		w.m.put<uint32_t>(w.machine + 0x104 + 16 * 24, 0xFFFFFFFEU);
+		w.m.put<uint32_t>(w.slot, 0xFFFFFFFBU);
+		assert(w.storm().complete && w.t.settled[0].written == 0xFFFFFFFEU);
+		const uint32_t seen = w.t.settled[0].samples;
+		w.m.put<uint32_t>(w.machine + 0x104 + 16 * 24, 2);
+		w.m.put<uint32_t>(w.slot, 1);
+		w.m.clock = 20 * S;
+		sampleExclusive(w.m, w.gate, w.t, w.machine);
+		assert(w.t.settled[0].samples == seen + 1 && !w.t.settled[0].regressed && !w.t.regressions);
+	}
+	{ // Teardown completions are attributed to C with the dying owner's port.
+		World w;
+		w.m.put<uint32_t>(w.slot, 99);
+		w.m.put<uint32_t>(w.chA + 0x20, 16);           // the active (dying) context owns idx 16
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		assert(w.storm().complete);
+		leave(mine);
+		assert(w.t.teardownCompletions == 1 && !w.t.stormCompletions && w.t.settled[0].kind == KindTeardownActive);
+		World v;                                       // the dying owner sits in the pending port
+		v.m.put<uint32_t>(v.slot, 99);
+		v.m.put<uint32_t>(v.chA + 0x20, 16);
+		v.m.active = nullptr;
+		v.m.pending = reinterpret_cast<void *>(v.ctxA);
+		uint64_t o2 = v.m.add(0xffffff8000d00000ULL, 0x1300);
+		v.m.put(o2 + 0x1298, v.ctxA);
+		mine = enter(v.m, v.marks, v.base, v.base + 0x6956F, reinterpret_cast<void *>(o2 + 0x5D0));
+		assert(v.storm().complete);
+		leave(mine);
+		assert(v.t.teardownCompletions == 1 && v.t.settled[0].kind == KindTeardownPending);
+	}
+	{ // The ring of records keeps the newest eight.
+		World w;
+		for (unsigned i = 0; i < SettledSlots + 2; ++i) {
+			w.t.current[16] = {};
+			w.m.put<uint32_t>(w.machine + 0x104 + 16 * 24, 100 + i);
+			w.m.put<uint32_t>(w.slot, 97 + i);
+			const uint64_t t0 = 100 * i;
+			w.c.lastResetNs = (t0 + 3) * S;
+			w.at(t0); w.at(t0 + 6);
+			assert(w.at(t0 + 12).complete);
+		}
+		assert(w.t.settledNext == SettledSlots + 2 && w.t.settled[0].written == 100 + SettledSlots);
+		assert(w.t.settled[1].written == 101 + SettledSlots && w.t.settled[2].written == 102);
+	}
+}
+
 int main() {
 	episodes();
 	guardTable();
@@ -546,6 +677,7 @@ int main() {
 	production();
 	races();
 	teardown();
+	settled();
 	// Teardown-site verification: a synthetic image with a correct call at
 	// RL-5 and movl $reason,%edx at RL-10 passes; every drift refuses.
 	static std::array<uint8_t,0x70000> img {};

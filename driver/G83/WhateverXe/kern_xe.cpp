@@ -490,6 +490,8 @@ uint64_t XE::wrapTGLOrphanFinish(void *machine,void *event,uint32_t reason) {
 	const uint64_t r=(callbackXE && callbackXE->orgTGLOrphanFinish)
 		? FunctionCast(wrapTGLOrphanFinish,callbackXE->orgTGLOrphanFinish)(machine,event,reason) : 0;
 	TGLOrphan::leave(mine);
+	// Read-only witness for settled stamps (no-op until the first completion).
+	TGLOrphan::sampleExclusive(env,tglOrphanGate,tglOrphanTable,reinterpret_cast<uint64_t>(machine));
 	return r;
 }
 

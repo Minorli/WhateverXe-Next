@@ -70,9 +70,17 @@ producer, unreadable and foreign owner hops, the slot or submission changing
 between the reads and the write, a concurrent evaluation, audit reasons,
 installer anchor drift, the mark table and `-wex-no-orphan-storm`. The native
 callees, IOAccel locks, return-address capture and all hardware are modelled.
+Every completion is attributed (`stormCompletions` / `teardownCompletions`,
+and the dying owner's port) and recorded in `settled[8]`; for 60 s the slot
+is re-read from both wrappers, and a value below the written stamp (modulo
+2^32) counts as a regression. Counterexamples cover attribution, the window,
+index reuse (submitted count below the written stamp), a replaced slot, a
+foreign event machine, a busy gate and wrap-around.
 Passing does not establish that a settled stamp's work was destroyed rather
 than retained in a native queue; that requires live `TGLOrphanLive` and
-`TGLRecoveryLive` evidence from a storm.
+`TGLRecoveryLive` evidence from a storm. Sampling is periodic only while
+events finish, so a zero regression count is weaker evidence than a
+non-zero one.
 
 `tgl_reset_poll_native` executes the production installer, naked bridge and
 bounded full-width GDRST helper inside the fixed TGL reset body. It preserves

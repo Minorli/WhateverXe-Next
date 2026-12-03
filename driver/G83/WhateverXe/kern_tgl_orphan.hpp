@@ -14,10 +14,21 @@
 #define kern_tgl_orphan_hpp
 #include <stdint.h>
 namespace TGLOrphan {
-constexpr unsigned Indices=64,LogSlots=8;
+constexpr unsigned Indices=64,LogSlots=8,SettledSlots=8;
 struct Episode {
  uint64_t first,last;
  uint32_t idx,sent,done,timeouts;
+};
+// One settled stamp (round 3, for the hardware verdict). kind: KindStorm,
+// or the port(s) whose dying owner admitted the teardown exemption. After the
+// write, sampleSettled() re-reads the slot: a value below `written` means the
+// GPU later wrote an older stamp, i.e. work the rule treated as destroyed was
+// retained and executed. `slot` 0 = sampling ended (window over, or the
+// index's stamp table, slot or submitted count changed).
+enum Kind : uint32_t { KindStorm=1, KindTeardownActive=2, KindTeardownPending=4 };
+struct Settled {
+ uint64_t ns,slot,stamps,firstRegressionNs;
+ uint32_t idx,written,doneBefore,kind,lowest,regressed,samples,pad;
 };
 struct Table {
  uint64_t calls,invalidIdx,loops,logNext;
@@ -30,6 +41,10 @@ struct Table {
  uint32_t typeSeen,lutSeen;
  Episode current[Indices];
  Episode log[LogSlots];
+ // Appended in round 3; the fields above keep their offsets for existing
+ // decoders. completions = stormCompletions + teardownCompletions.
+ uint64_t stormCompletions,teardownCompletions,regressions,samples,settledNext;
+ Settled settled[SettledSlots];
 };
 // Reason bits for the last decision (0 = completed). UnusableIdx: an
 // event-machine hop (accel, stamps, submitted, slot) was unreadable. Before
@@ -297,6 +312,7 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  g.streamer=streamerOK;
  // Not read is reported as unreadable, never as a busy ring.
  g.ringUnreadable=true;
+ bool exemptActive=false,exemptPending=false;
  if (g.streamer) {
   // Active/pending contexts exactly as the native timeout obtains them,
   // through the scheduler vtable, but only when that slot is the solved
@@ -318,8 +334,9 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   g.owner=ownerBlocks(ownsActive==Owns::Yes,dyingContext(td,active))||
    ownerBlocks(ownsPending==Owns::Yes,dyingContext(td,pending));
   // The exemption was used: an owner exists and every owner is dying.
-  g.teardownExempt=!g.owner && ((ownsActive==Owns::Yes && dyingContext(td,active))||
-   (ownsPending==Owns::Yes && dyingContext(td,pending)));
+  exemptActive=!g.owner && ownsActive==Owns::Yes && dyingContext(td,active);
+  exemptPending=!g.owner && ownsPending==Owns::Yes && dyingContext(td,pending);
+  g.teardownExempt=exemptActive || exemptPending;
   if (g.teardownExempt && gap>MaxTeardownGap) g.gapOK=false;
   uint64_t bar {};
   if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
@@ -350,7 +367,36 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  env.store32(slot,sent);
  env.signal(accel,1ULL<<static_cast<unsigned>(idx));
  ++t.completions;
+ if (g.teardownExempt) ++t.teardownCompletions; else ++t.stormCompletions;
+ Settled &r=t.settled[t.settledNext%SettledSlots];
+ r={};
+ r.slot=slot;r.stamps=stamps;r.idx=static_cast<uint32_t>(idx);
+ r.written=sent;r.doneBefore=done;r.lowest=sent;
+ r.kind=g.teardownExempt ? ((exemptActive ? KindTeardownActive : 0U)|(exemptPending ? KindTeardownPending : 0U)) : KindStorm;
+ __atomic_store_n(&r.ns,now,__ATOMIC_RELEASE);
+ ++t.settledNext;
  return {true,0};
+}
+// Re-read settled slots for SampleWindowNs after the write. Writes only the
+// table, under the caller's gate. Called from both wrappers with the event
+// machine they received; a record of another machine is left alone.
+constexpr uint64_t SampleWindowNs=60000000000ULL;
+template<class Env> void sampleSettled(Env &env,Table &t,uint64_t machine,uint64_t now) {
+ for (auto &r:t.settled) {
+  if (!r.slot) continue;
+  if (now<r.ns || now-r.ns>SampleWindowNs) {r.slot=0;continue;}
+  uint64_t stamps {},slot {};uint32_t sent {},value {};
+  if (!env.u64(machine+Off::MachineStamps,stamps) || stamps!=r.stamps) continue;
+  if (!env.u64(stamps+static_cast<uint64_t>(r.idx)*8,slot) || slot!=r.slot ||
+      !env.u32(machine+Off::MachineSent+static_cast<uint64_t>(r.idx)*Off::SentStride,sent) ||
+      static_cast<int32_t>(sent-r.written)<0) {r.slot=0;continue;}   // index reused or reset
+  if (!env.u32(slot,value)) continue;
+  ++r.samples;++t.samples;
+  if (static_cast<int32_t>(value-r.written)<0) {
+   if (!r.regressed++) {r.firstRegressionNs=now;++t.regressions;}
+   if (static_cast<int32_t>(value-r.lowest)<0) r.lowest=value;
+  }
+ }
 }
 
 // Serialises evaluations: the episode table and audit fields are shared by
@@ -362,8 +408,23 @@ template<class Env> Decision evaluateExclusive(Env &env,Gate &gate,Table &t,cons
  if (!__atomic_compare_exchange_n(&gate.busy,&expected,1U,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
   return {false,Contended};
  const Decision d=evaluate(env,t,marks,c,machine,idx);
+ if (machine && t.completions) sampleSettled(env,t,machine,env.now());
  __atomic_store_n(&gate.busy,0U,__ATOMIC_RELEASE);
  return d;
+}
+// finishEvent path: no gate traffic unless the newest settled record is
+// inside the window. A busy gate skips this sample (never waits).
+template<class Env> void sampleExclusive(Env &env,Gate &gate,Table &t,uint64_t machine) {
+ if (!machine || !__atomic_load_n(&t.completions,__ATOMIC_RELAXED)) return;
+ const uint64_t next=__atomic_load_n(&t.settledNext,__ATOMIC_RELAXED);
+ const uint64_t newest=__atomic_load_n(&t.settled[(next+SettledSlots-1)%SettledSlots].ns,__ATOMIC_ACQUIRE);
+ const uint64_t now=env.now();
+ if (!newest || now<newest || now-newest>SampleWindowNs) return;
+ uint32_t expected=0;
+ if (!__atomic_compare_exchange_n(&gate.busy,&expected,1U,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+  return;
+ sampleSettled(env,t,machine,now);
+ __atomic_store_n(&gate.busy,0U,__ATOMIC_RELEASE);
 }
 
 // finishEvent entry: mark the current thread when the caller is one of the
