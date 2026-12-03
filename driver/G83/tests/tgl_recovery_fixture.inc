@@ -1,4 +1,5 @@
 #include "kern_tgl_recovery.hpp"
+#include "../WhateverXe/kern_tgl_orphan.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,8 @@ uint32_t tglRecoveryCalls {},tglRecoveryReturns {};
 // compiling against the same entry-to-consumer contract.
 bool tglResetRestoreEnabled;uint32_t tglResetRestorePending;
 uint64_t tglRecoveryRecords[16][16] {},ticks {};
+// Orphan-rule reset linkage written by the wrapper (consumer: TGLOrphan::evaluate).
+uint64_t tglRecoveryLastResetNs {},tglRecoveryIndexResetNs[TGLOrphan::Indices] {};
 unsigned resets,resumes,stage;bool nativeOK,replaceScheduler,replaceOwner,timeout,expectStamp;
 uint32_t initialFailures;
 using TGLRecovery::field;
@@ -46,6 +49,7 @@ bool wait(void *r,uint32_t *value,uint32_t target,uint32_t us) {
 }
 const TGLRecovery::StampOps tglRecoveryStamp {submit,wait};
 void clock_get_uptime(uint64_t *value) {*value=++ticks;}
+void absolutetime_to_nanoseconds(uint64_t value,uint64_t *ns) {*ns=value*1000;}
 }
 #define arrsize(a) (sizeof(a)/sizeof((a)[0]))
 struct XE { static void wrapTGLRecovery(void *); };
@@ -72,6 +76,7 @@ int main() {
         expectStamp=ok && present;
         resets=resumes=stage=tglRecoveryCalls=tglRecoveryReturns=0;ticks=0;
         std::memset(tglRecoveryRecords,0,sizeof(tglRecoveryRecords));
+        tglRecoveryLastResetNs=0;std::memset(tglRecoveryIndexResetNs,0,sizeof(tglRecoveryIndexResetNs));
         XE::wrapTGLRecovery(channel);
         assert(resets==1 && resumes==1 && stage==(expectStamp ? 5 : 2));
         assert(tglRecoveryCalls==1 && tglRecoveryReturns==1);
@@ -85,6 +90,11 @@ int main() {
         assert(q[13]==(expectStamp ? 0x12345U : 0U) && q[14]==(expectStamp ? 0x12345U-unsigned(expired) : 0U));
         assert(field<uint32_t>(affected,0x17C)==failed && field<uint32_t>(channel,0x17C)==0);
         assert(field<uint32_t>(affected,0x178)==(expectStamp ? 0x12345U : 0xABCDEFU));
+        // Only a successful native reset links: at the post-reset clock sample,
+        // globally and for the affected channel's own stamp index.
+        assert(tglRecoveryLastResetNs==(ok ? 2000U : 0U));
+        for (unsigned i=0;i<TGLOrphan::Indices;++i)
+            assert(tglRecoveryIndexResetNs[i]==(ok && present && i==17 ? 2000U : 0U));
     }
     puts("BCS single-pass recovery: native ordering, bounded wait, failure accounting and real wrapper records");
 }

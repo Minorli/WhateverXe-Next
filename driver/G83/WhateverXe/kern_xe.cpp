@@ -391,15 +391,17 @@ void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	if(result.resetOK && tglResetRestoreEnabled)
+		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
+	uint64_t after {};clock_get_uptime(&after);
+	// Reset linkage for the orphan rule (kern_tgl_orphan.hpp): only a reset
+	// that the native routine reports successful counts.
 	if (result.resetOK) {
-		uint64_t ns {};absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+		uint64_t ns {};absolutetime_to_nanoseconds(after,&ns);
 		__atomic_store_n(&tglRecoveryLastResetNs,ns,__ATOMIC_RELEASE);
 		if (result.affected && result.index<TGLOrphan::Indices)
 			__atomic_store_n(&tglRecoveryIndexResetNs[result.index],ns,__ATOMIC_RELEASE);
 	}
-	if(result.resetOK && tglResetRestoreEnabled)
-		__atomic_store_n(&tglResetRestorePending,1U,__ATOMIC_RELEASE);
-	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
 		q[4]=reinterpret_cast<uintptr_t>(channel);q[5]=result.ring;
