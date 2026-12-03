@@ -36,6 +36,11 @@ enum Reason : uint64_t {
  // The active/pending owner could not be established (hop unreadable, or the
  // scheduler slot is not the solved getActiveContexts).
  OwnerUnknown=1<<10,
+ // The slot, its pointer or the submitted count changed between the guard
+ // reads and the write.
+ Changed=1<<11,
+ // Another evaluation held the table; this one went native unobserved.
+ Contended=1<<12,
 };
 constexpr uint32_t MinTimeouts=3;
 // Client-teardown sites recovered from the 2026-12-02 16:47 stackspin
@@ -229,10 +234,36 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  t.lastReason=why;
  t.armed=g.armed;
  if (why) return {false,why};
+ // Re-read every value the decision rests on immediately before the write.
+ // Progress on the slot means the work is alive; a newer submission must not
+ // be overwritten with an older `submitted`. The remaining window is the few
+ // instructions to the store, far below any GPU execution time.
+ uint64_t stamps2 {},slot2 {};uint32_t sent2 {},done2 {};
+ const bool same=env.u64(machine+Off::MachineStamps,stamps2) && stamps2==stamps &&
+  env.u64(stamps+static_cast<uint64_t>(idx)*8,slot2) && slot2==slot &&
+  env.u32(machine+Off::MachineSent+static_cast<uint64_t>(idx)*Off::SentStride,sent2) && sent2==sent &&
+  env.u32(slot,done2) && done2==done;
+ if (!same) {
+  t.lastReason=Changed;
+  return {false,Changed};
+ }
  env.store32(slot,sent);
  env.signal(accel,1ULL<<static_cast<unsigned>(idx));
  ++t.completions;
  return {true,0};
+}
+
+// Serialises evaluations: the episode table and audit fields are shared by
+// every thread that reaches eventTimeout. A busy gate is never waited on.
+struct Gate { uint32_t busy; };
+template<class Env> Decision evaluateExclusive(Env &env,Gate &gate,Table &t,const Marks &marks,
+ const Config &c,uint64_t machine,int idx) {
+ uint32_t expected=0;
+ if (!__atomic_compare_exchange_n(&gate.busy,&expected,1U,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+  return {false,Contended};
+ const Decision d=evaluate(env,t,marks,c,machine,idx);
+ __atomic_store_n(&gate.busy,0U,__ATOMIC_RELEASE);
+ return d;
 }
 
 // finishEvent entry: mark the current thread when the caller is one of the

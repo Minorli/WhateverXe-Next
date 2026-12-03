@@ -404,6 +404,7 @@ void XE::wrapTGLRecovery(void *channel) {
 namespace {
 TGLOrphan::Table tglOrphanTable {};
 TGLOrphan::Marks tglOrphanMarks {};
+TGLOrphan::Gate tglOrphanGate {};
 mach_vm_address_t tglOrphanAccelBase {},tglOrphanSignalUpdate {},tglOrphanActiveContexts {};
 bool tglOrphanKillSwitch {};
 bool tglOrphanSerialize(void *,void *,OSSerialize *serializer) {
@@ -456,7 +457,8 @@ struct TGLOrphanKernel {
 void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
 	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts};
-	if (TGLOrphan::evaluate(env,tglOrphanTable,tglOrphanMarks,config,reinterpret_cast<uint64_t>(machine),idx).complete)
+	if (TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
+		reinterpret_cast<uint64_t>(machine),idx).complete)
 		return nullptr;
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
 		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);

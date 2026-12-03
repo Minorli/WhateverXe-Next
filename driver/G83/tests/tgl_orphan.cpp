@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 using namespace TGLOrphan;
@@ -30,6 +31,7 @@ struct Model {
 	uint64_t clock {}, activeFn {}, activeCalls {};
 	void *self {}, *active {}, *pending {};
 	std::vector<std::pair<uint64_t,uint64_t>> signals;
+	std::function<void()> during; // runs inside the decision, after the guard reads began
 	unsigned stores {};
 	uint8_t *at(uint64_t a, size_t n) {
 		for (auto &r : regions)
@@ -48,6 +50,7 @@ struct Model {
 	void *thread() { return self; }
 	void activeContexts(uint64_t fn, uint64_t, uint32_t, void **a, void **p) {
 		++activeCalls;
+		if (during) { auto f = during; during = nullptr; f(); }
 		if (fn != activeFn) return; // a different routine reports nothing
 		*a = active; *p = pending;
 	}
@@ -61,6 +64,7 @@ struct World {
 	Model m;
 	Table t {};
 	Marks marks {};
+	Gate gate {};
 	Config c {};
 	uint64_t base = 0xffffff7f80000000ULL;
 	uint64_t machine, accel, stamps, slot, sched, vt, streamer, bar, ctxA, ctxB, chA, chB;
@@ -106,7 +110,7 @@ struct World {
 		m.self = &thread1;
 		c = {base, false, m.activeFn};
 	}
-	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluate(m, t, marks, c, machine, idx); }
+	Decision at(uint64_t seconds) { m.clock = seconds * S; return evaluateExclusive(m, gate, t, marks, c, machine, idx); }
 	// Three timeouts over 12 s: the third is the first eligible evaluation.
 	Decision storm() { at(0); at(6); return at(12); }
 	// store32 is the only write path of the decision.
@@ -290,6 +294,45 @@ static void production() {
 	}
 }
 
+// Between the guard reads and the write the GPU or another thread can move
+// the slot or submit more work; the write must then not happen (a stale
+// `submitted` written over a newer completion would regress the stamp).
+static void races() {
+	auto raced = [](void (*mutate)(World &)) {
+		World w;
+		w.at(0); w.at(6);
+		w.m.during = [&w, mutate] { mutate(w); };
+		auto d = w.at(12);
+		return !d.complete && (d.reason & Changed) && w.untouched() && w.t.completions == 0;
+	};
+	assert(raced([](World &w) { w.m.put<uint32_t>(w.slot, 98); }));                 // partial progress
+	assert(raced([](World &w) { w.m.put<uint32_t>(w.slot, 100); }));                // completed meanwhile
+	assert(raced([](World &w) { w.m.put<uint32_t>(w.machine + 0x104 + 16 * 24, 101); })); // new submission
+	assert(raced([](World &w) { w.m.put<uint64_t>(w.stamps + 16 * 8, w.slot + 4); }));    // slot pointer moved
+	{ // An unrelated index changing does not matter.
+		World w;
+		w.at(0); w.at(6);
+		w.m.during = [&w] { w.m.put<uint32_t>(w.machine + 0x104 + 17 * 24, 5); };
+		assert(w.at(12).complete);
+	}
+	{ // A concurrent evaluation while the table is held goes native, untouched.
+		World w;
+		w.at(0); w.at(6);
+		Decision inner {};
+		Table before {};
+		w.m.during = [&] {
+			memcpy(&before, &w.t, sizeof(Table));
+			inner = evaluateExclusive(w.m, w.gate, w.t, w.marks, w.c, w.machine, 16);
+		};
+		auto d = w.at(12);
+		assert(!inner.complete && inner.reason == Contended);
+		assert(d.complete && w.m.stores == 1 && w.m.signals.size() == 1);
+		assert(before.calls == w.t.calls && before.current[16].timeouts == w.t.current[16].timeouts);
+		assert(w.gate.busy == 0);
+		assert(evaluateExclusive(w.m, w.gate, w.t, w.marks, w.c, w.machine, 16).reason != Contended);
+	}
+}
+
 static void teardown() {
 	{ // The marked teardown thread may settle the stamp of the context it destroys.
 		World w;
@@ -362,6 +405,7 @@ int main() {
 	episodes();
 	guardTable();
 	production();
+	races();
 	teardown();
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
