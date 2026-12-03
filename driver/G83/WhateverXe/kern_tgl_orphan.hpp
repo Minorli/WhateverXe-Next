@@ -80,6 +80,9 @@ inline bool ownerBlocks(bool owns,bool dying) { return owns && !dying; }
 // 3, 4, 5, 8, 37 and 189, so any positive gap is a candidate; the reference
 // Fix 1 rule also only requires submitted-slot > 0.
 constexpr uint64_t MinStuckNs=10000000000ULL;
+// The teardown exemption keeps the bound of its source, community Fix 2 in
+// upstream #44 (1 <= submitted - completed <= 2; its one actuation had 1).
+constexpr int32_t MaxTeardownGap=2;
 inline bool isLoop(const Episode &e,uint64_t minNs) {
  return e.timeouts>=3 && e.last-e.first>=minNs;
 }
@@ -268,6 +271,7 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   // The exemption was used: an owner exists and every owner is dying.
   g.teardownExempt=!g.owner && ((ownsActive==Owns::Yes && dyingContext(td,active))||
    (ownsPending==Owns::Yes && dyingContext(td,pending)));
+  if (g.teardownExempt && gap>MaxTeardownGap) g.gapOK=false;
   uint64_t bar {};
   if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
    uint32_t head {},tail {};

@@ -393,6 +393,7 @@ static void races() {
 static void teardown() {
 	{ // The marked teardown thread may settle the stamp of the context it destroys.
 		World w;
+		w.m.put<uint32_t>(w.slot, 99);                 // one behind, as in #44 Fix 2's actuation
 		w.m.put<uint32_t>(w.chA + 0x20, 16);           // active context owns idx 16
 		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
 		w.m.put(object + 0x1298, w.ctxA);              // GL contextStop holds ctxA
@@ -408,6 +409,7 @@ static void teardown() {
 	  // but a teardown thread without an owning dying context is case B and does.
 		World w;
 		w.c.lastResetNs = 0;
+		w.m.put<uint32_t>(w.slot, 98);
 		w.m.put<uint32_t>(w.chA + 0x20, 16);
 		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
 		w.m.put(object + 0x1298, w.ctxA);
@@ -422,6 +424,20 @@ static void teardown() {
 		auto d = v.storm();
 		assert(!d.complete && d.reason == NoReset && v.untouched());
 		leave(mine);
+	}
+	{ // The exemption keeps the reference bound 1..2 (#44 Fix 2, the source of
+	  // v10.3): the v10.1 widening was derived from storm (case B) data only. A
+	  // dying context with more stamps outstanding may still have work in flight.
+		World w;
+		w.m.put<uint32_t>(w.chA + 0x20, 16);           // slot 97, submitted 100: gap 3
+		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
+		w.m.put(object + 0x1298, w.ctxA);
+		Mark *mine = enter(w.m, w.marks, w.base, w.base + 0x6956F, reinterpret_cast<void *>(object + 0x5D0));
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & Gap) && w.untouched());
+		leave(mine);
+		World v;                                       // same gap without an owner: case B
+		assert(v.storm().complete);
 	}
 	{ // Another thread gains nothing from someone else's mark.
 		World w;
