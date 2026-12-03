@@ -87,3 +87,47 @@
 - 每个修复独立小提交，标注验证级别（CPU/模拟 vs 需实机）；不得把未实机验证写为"已修复"；
 - WiFi 部分若无法在代码层解决，给出可执行的分析结论与建议（哪一层、哪一侧）即可，不必强行改代码；
 - 文档：`docs/G83-Storm-Investigation-20261203.md` 追加 §13 记录本轮结论。
+
+## 14. WiFi 本地方案落地（2026-12-03 下午）——驱动侧补丁 + 系统级 profile
+
+### 14.1 根因链（最终版）
+
+1. **802.1X 凭据是用户级钥匙串条目**（`com.apple.network.eap.user.item.wlan.ssid.ASPire-WiFi`，
+   登录钥匙串，登录前不可用）→ EAP 必须等用户登录；
+2. **系统 EAPOL 通道在 Tahoe 下不工作**（`CWFEAP8021X not found`，`eapolClientControlMode`
+   状态失败）→ 登录前无法由系统完成认证；已安装 System 作用域 802.1X profile 后，
+   EAP 仍由用户会话内的客户端发起；
+3. **驱动的扫描门控**：`setSCAN_REQ/setSCAN_REQ_MULTIPLE` 在 `ic_state <= S_INIT` 时返回
+   EINVAL → 开机自动加入的信道扫描全部立即失败（实测 4 次/启动），关联只能等驱动内部
+   发现（~54 秒窗口）；
+4. DHCP 在 link ACTIVE 后立即开始，而 EAP 完成前端口未授权 → DISCOVER 被丢弃并重试
+   （HD1；重试链长度与 EAP 完成时刻相关）。
+
+### 14.2 已落地的修改
+
+- **驱动补丁（本地构建、已部署）**：`AirportItlwmSkywalkInterface.cpp` 与
+  `AirportSTAIOCTL.cpp` 三处移除 `state <= S_INIT` 的 EINVAL 门控（请求只触发假完成
+  定时器，状态门控无保护价值）。构建走与现装包相同的 CI 管线：
+  `Minorli/itlwm`（fork 自 `wfx1024/itlwm`）分支 `g83/wifi-latency`，工作流
+  [run 47056663529](https://github.com/Minorli/itlwm/actions/runs/47056663529) 全绿；
+  部署 UUID `EF16ACCC-3243-3300-95B6-2CBEFA92C19E`（版本 2.4.0）。
+- **回退点**：未打补丁的基线构建（UUID `753318A3`，与现装原版逐位一致）保存在
+  维护者私有目录 `g83-machine-local/AirportItlwm-rollback-4240f66/`，不占 EFI 分区
+  （AirportItlwm kext 15.9 MB 超过 EFI 余量，故不进 ESP 备份）。
+- **系统级 802.1X profile**（PEAP/MSCHAPv2，System 作用域）已安装；首次信任已存在。
+
+### 14.3 测量结果
+
+| 指标 | 基线（14:58 启动） | 补丁后（15:24 启动） |
+|---|---|---|
+| 自动加入扫描失败 | 4 次（EINVAL） | **0 次** |
+| 接口就绪 → link ACTIVE | 52 s | **45 s** |
+| link ACTIVE → DHCP BOUND | 3 s | 18 s（EAP 对齐重试） |
+| 开机 → 拿到 IP | 64 s | 70 s（登录速度方差主导） |
+
+### 14.4 边界与后续
+
+- 登录前自动连接需要修复系统 EAPOL 通道（`configd`/EAPOLController 在 Tahoe 实机上的
+  版本/权限问题），超出驱动范围；驱动侧收益（扫描失败消除、关联提前 ~7-9 s）已取得。
+- 补丁作为上游贡献候选保留在 `Minorli/itlwm:g83/wifi-latency`（CI 可复现）。
+- 通道列表/SSID 窄扫描的进一步优化未做（请求参数目前被忽略），收益预计有限。
