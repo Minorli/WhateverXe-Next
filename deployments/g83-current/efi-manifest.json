@@ -6,7 +6,7 @@
   "full_EFI_repository": "Minorli/g83-11gen-hackintosh-tahoe-efi",
   "full_EFI_path": "EFI",
   "driver_commit": "06d3a52",
-  "driver_uuid": "59BFDDAE-A4A8-3E58-9341-3DD28B891C65",
+  "driver_uuid": "2F1F2EC9-70DC-3DCE-8665-6160326DDD22",
   "identity_redactions": [
     "PlatformInfo/Generic/MLB",
     "PlatformInfo/Generic/ROM",
