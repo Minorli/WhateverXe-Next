@@ -78,6 +78,33 @@ inline bool dyingContext(const Mark *mark,const void *c) {
  return mark && c && (c==mark->hwctx[0] || c==mark->hwctx[1]);
 }
 inline bool ownerBlocks(bool owns,bool dying) { return owns && !dying; }
+// Install-time verification of a teardown call site against the loaded
+// accelerator image (maintainer, 2026-12-03; byte layout confirmed on the
+// local 16.0.32 binary): at RL the call to finishEvent has just returned, so
+// RL-5 holds E8 with a displacement that lands on finishOffset, and RL-10
+// holds `movl $reason,%edx`. Internal calls are not relocated by the loader,
+// so literal checks are valid. A missing or moved site must keep the rule
+// uninstalled, never guess.
+struct SiteCall { uint32_t ra,reasonImm; };
+constexpr SiteCall SiteCalls[] {
+ {0x6956F,0x41}, // IGAccelGLContext::contextStop
+ {0x56AD, 0x42}, // IGAccelCLContext::contextStop
+ {0x2F25F,0x41}, // IGAccelCommandQueue::commandQueueStop
+};
+inline bool verifySite(const SiteCall &c,uint64_t finishOffset,
+ bool (*read8)(void *,uint64_t,uint8_t &),void *ctx) {
+ uint8_t op {};
+ if (!read8(ctx,c.ra-5,op) || op!=0xE8) return false;
+ uint8_t disp[4] {};
+ for (unsigned i=0;i<4;++i) if (!read8(ctx,c.ra-4+i,disp[i])) return false;
+ const int32_t rel=static_cast<int32_t>(static_cast<uint32_t>(disp[0])|
+  (static_cast<uint32_t>(disp[1])<<8)|(static_cast<uint32_t>(disp[2])<<16)|
+  (static_cast<uint32_t>(disp[3])<<24));
+ if ((static_cast<int64_t>(c.ra)-5+5+rel)!=static_cast<int64_t>(finishOffset)) return false;
+ uint8_t imm[5] {};
+ for (unsigned i=0;i<5;++i) if (!read8(ctx,c.ra-10+i,imm[i])) return false;
+ return imm[0]==0xBA && imm[1]==static_cast<uint8_t>(c.reasonImm) && imm[2]==0 && imm[3]==0 && imm[4]==0;
+}
 // 2026-12-02 12:01 storm: stuck indices showed submitted-completion gaps of
 // 3, 4, 5, 8, 37 and 189, so any positive gap is a candidate; the reference
 // Fix 1 rule also only requires submitted-slot > 0.

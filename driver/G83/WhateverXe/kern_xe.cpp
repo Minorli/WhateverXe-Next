@@ -13183,6 +13183,18 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 						b=*reinterpret_cast<const uint8_t *>(address+offset);return true;}) &&
 					patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15E90 &&
 					!memcmp(reinterpret_cast<void *>(address+0x15E90),finishHead,sizeof(finishHead));
+				// The teardown sites must match byte-for-byte before the rule
+				// installs: the call to finishEvent, its displacement and the
+				// reason immediate at each verified return address.
+				if (orphanOK) {
+					auto readImg=[](void *ctx,uint64_t off,uint8_t &v)->bool {
+						v=*reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(ctx)+off);
+						return true;
+					};
+					for (const auto &c:TGLOrphan::SiteCalls)
+						orphanOK=orphanOK && TGLOrphan::verifySite(c,0x15E90,readImg,
+							reinterpret_cast<void *>(address));
+				}
 				patcher.clearError();
 				if (orphanOK) {
 					tglOrphanAccelBase=address;

@@ -545,6 +545,27 @@ int main() {
 	production();
 	races();
 	teardown();
+	// Teardown-site verification: a synthetic image with a correct call at
+	// RL-5 and movl $reason,%edx at RL-10 passes; every drift refuses.
+	static std::array<uint8_t,0x70000> img {};
+	auto put=[&](uint32_t off,std::initializer_list<uint8_t> bytes){uint32_t i=off;for(auto b:bytes)img[i++]=b;};
+	auto readImg=[](void *ctx,uint64_t off,uint8_t &v)->bool{
+		v=static_cast<std::array<uint8_t,0x70000> *>(ctx)->at(off);return true;};
+	for (const auto &c:TGLOrphan::SiteCalls) {
+		put(c.ra-10,{0xBA,static_cast<uint8_t>(c.reasonImm),0,0,0});
+		const int32_t rel=static_cast<int32_t>(0x15E90)-(static_cast<int32_t>(c.ra));
+		put(c.ra-5,{0xE8,static_cast<uint8_t>(rel),static_cast<uint8_t>(rel>>8),
+			static_cast<uint8_t>(rel>>16),static_cast<uint8_t>(rel>>24)});
+		assert(TGLOrphan::verifySite(c,0x15E90,readImg,&img));
+	}
+	// wrong immediate refuses
+	img[SiteCalls[0].ra-9]=0x42;
+	assert(!TGLOrphan::verifySite(SiteCalls[0],0x15E90,readImg,&img));
+	img[SiteCalls[0].ra-9]=0x41;
+	// wrong target refuses
+	const uint32_t ridx=SiteCalls[1].ra-5;
+	img[ridx]=0x90;
+	assert(!TGLOrphan::verifySite(SiteCalls[1],0x15E90,readImg,&img));
 	printf("TGLOrphan logic: all cases passed\n");
 	return 0;
 }
