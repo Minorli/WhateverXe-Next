@@ -53,6 +53,27 @@ This CPU check does not execute the donor's callback bodies, Lilu installation,
 IOAccel locking, GPU execution or stamp retirement. The exact donor guards and
 an observed live recovery are required at those boundaries.
 
+`tgl_orphan` runs `TGLOrphan::evaluate`, `enter` and `leave`, the decision
+called by the eventTimeout and finishEvent wrappers, against a model of the
+exact 16.0.32 event-machine, accelerator, scheduler, streamer and context
+layout at fake kernel addresses; unmodelled addresses are unreadable. A stamp
+may be settled (slot = submitted, `signalStampUpdate(1 << idx)`, no channel)
+only after three timeouts over 10 s on one (submitted, completed) pair, a
+positive gap, outside the display range and simulation, with the LUT
+streamer resolved, the MMIO ring idle and read, both execlist ports read
+through the solved `getActiveContexts` and neither owning the index, and a
+successful WEX reset inside the episode (or of the index's own channel at
+most 10 s before it). Inside a marked teardown `finishEvent` the context
+being destroyed may own the index without a reset, with a gap of 1..2 (the
+bound of upstream #44 Fix 2). Counterexamples cover each guard through its
+producer, unreadable and foreign owner hops, the slot or submission changing
+between the reads and the write, a concurrent evaluation, audit reasons,
+installer anchor drift, the mark table and `-wex-no-orphan-storm`. The native
+callees, IOAccel locks, return-address capture and all hardware are modelled.
+Passing does not establish that a settled stamp's work was destroyed rather
+than retained in a native queue; that requires live `TGLOrphanLive` and
+`TGLRecoveryLive` evidence from a storm.
+
 `tgl_reset_poll_native` executes the production installer, naked bridge and
 bounded full-width GDRST helper inside the fixed TGL reset body. It preserves
 native scratch writes, forcewake release and context-replay/false exits, checks
