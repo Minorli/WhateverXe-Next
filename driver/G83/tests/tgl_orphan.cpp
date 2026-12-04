@@ -81,7 +81,7 @@ struct World {
 		sched = m.add(0xffffff8000500000ULL, 0xD00);
 		vt = m.add(0xffffff8000600000ULL, 0x200);
 		streamer = m.add(0xffffff8000700000ULL, 0x60);
-		bar = m.add(0xffffff8000800000ULL, 0x40);
+		bar = m.add(0xffffff8000800000ULL, 0x1CD000); // covers VECS1 ring base too
 		ctxA = m.add(0xffffff8000900000ULL, 0x100);
 		ctxB = m.add(0xffffff8000a00000ULL, 0x100);
 		chA = m.add(0xffffff8000b00000ULL, 0x40);
@@ -101,9 +101,9 @@ struct World {
 		m.activeFn = 0xffffff7f80038000ULL;          // the routine at vtable+0x198
 		m.put(vt + 0x198, m.activeFn);
 		m.put(sched + 0xCA0, streamer);
-		m.put(streamer + 0x50, bar);
-		m.put<uint32_t>(bar + 0x34, 0x2a0);          // head == tail: idle
-		m.put<uint32_t>(bar + 0x30, 0x2a0);
+		m.put(accel + Off::AccelBar, bar);
+		m.put<uint32_t>(bar + Off::RingBase[0] + 0x34, 0x2a0); // head == tail: idle
+		m.put<uint32_t>(bar + Off::RingBase[0] + 0x30, 0x2a0);
 		m.put(ctxA + 0xB8, chA);
 		m.put(ctxB + 0xB8, chB);
 		m.put<uint32_t>(chA + 0x20, 40);             // other contexts' stamps
@@ -280,10 +280,31 @@ static void production() {
 	assert(blocked([](World &w) { w.m.put<uint64_t>(w.accel + 0x1250, 0); }, NoStreamer));
 	assert(blocked([](World &w) { w.m.put<uint8_t>(w.base + Off::Lut + 16, 8); }, NoStreamer));
 	assert(blocked([](World &w) { w.m.put<uint64_t>(w.sched + 0xCA0, 0); }, NoStreamer));
-	assert(blocked([](World &w) { w.m.put<uint32_t>(w.chA + 0x20, 16); }, Owner));
-	assert(blocked([](World &w) { w.m.pending = reinterpret_cast<void *>(w.ctxB); w.m.put<uint32_t>(w.chB + 0x20, 16); }, Owner));
-	assert(blocked([](World &w) { w.m.put<uint32_t>(w.bar + 0x34, 0x1000); }, RingBusy));
-	assert(blocked([](World &w) { w.m.put<uint64_t>(w.streamer + 0x50, 0); }, RingUnreadable));
+	{ // Known owner plus an observed reset and an idle ring: settle, because
+	  // the reset consumed the owner's queued work (2026-12-04 16:19 storm).
+		World w; w.m.put<uint32_t>(w.chA + 0x20, 16);
+		auto d = w.storm();
+		assert(d.complete && !w.untouched());
+	}
+	{ // Same owner without a reset inside the episode stays blocked.
+		World w; w.m.put<uint32_t>(w.chA + 0x20, 16); w.c.lastResetNs = 0;
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & Owner) && w.untouched());
+	}
+	{ // Pending owner settles the same way when the reset linkage holds.
+		World w; w.m.pending = reinterpret_cast<void *>(w.ctxB);
+		w.m.put<uint32_t>(w.chB + 0x20, 16);
+		auto d = w.storm();
+		assert(d.complete && !w.untouched());
+	}
+	assert(blocked([](World &w) { w.m.put<uint32_t>(w.bar + Off::RingBase[0] + 0x34, 0x1000); }, RingBusy));
+	assert(blocked([](World &w) { w.m.put<uint64_t>(w.accel + Off::AccelBar, 0); }, RingUnreadable));
+	{ // A busy ring keeps a known owner blocked even with the reset linkage.
+		World w; w.m.put<uint32_t>(w.chA + 0x20, 16);
+		w.m.put<uint32_t>(w.bar + Off::RingBase[0] + 0x34, 0x1000);
+		auto d = w.storm();
+		assert(!d.complete && (d.reason & Owner) && (d.reason & RingBusy) && w.untouched());
+	}
 	// Owner unknown is not "no owner": an unreadable getActiveContexts hop, a
 	// vtable slot that is not the solved getActiveContexts, or an unreadable
 	// context/channel must block (docs §6: "no active or pending context owns
@@ -487,6 +508,7 @@ static void teardown() {
 	}
 	{ // Another thread gains nothing from someone else's mark.
 		World w;
+		w.c.lastResetNs = 0;      // isolate the marker path from the reset branch
 		w.m.put<uint32_t>(w.chA + 0x20, 16);
 		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
 		w.m.put(object + 0x1298, w.ctxA);
@@ -500,6 +522,7 @@ static void teardown() {
 	}
 	{ // The teardown excuses only its own contexts, not another owner.
 		World w;
+		w.c.lastResetNs = 0;      // isolate the marker path from the reset branch
 		w.m.put<uint32_t>(w.chA + 0x20, 16);
 		uint64_t object = w.m.add(0xffffff8000d00000ULL, 0x1300);
 		w.m.put(object + 0x1298, w.ctxB);              // destroying B, A owns idx

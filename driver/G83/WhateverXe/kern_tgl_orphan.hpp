@@ -164,6 +164,11 @@ struct Guards {
  bool streamer {},owner {},ringIdle {},ringUnreadable {};
  bool ownerUnknown {};
  bool resetSeen {},teardownExempt {};
+ // A WEX-observed reset inside the episode plus a genuinely idle ring means
+ // the owning client's queued work was destroyed by that reset: the stamp
+ // bookkeeping may be settled even though the client is alive. The 60 s
+ // post-write sampling (regressions) is the safety net for this branch.
+ bool resetSettled {};
  bool stormOff {};
 };
 inline uint64_t reason(const Guards &g) {
@@ -174,7 +179,7 @@ inline uint64_t reason(const Guards &g) {
  if (g.display) r|=Display;
  if (g.sim) r|=Sim;
  if (!g.streamer) r|=NoStreamer;
- if (g.owner) r|=Owner;
+ if (g.owner && !g.resetSettled) r|=Owner;
  if (g.ownerUnknown) r|=OwnerUnknown;
  if (!g.resetSeen && !g.teardownExempt) r|=NoReset;
  if (g.stormOff && !g.teardownExempt) r|=StormOff;
@@ -191,7 +196,12 @@ namespace Off {
 constexpr uint64_t MachineAccel=0x10,MachineStamps=0x28,MachineSent=0x104,SentStride=24;
 constexpr uint64_t AccelFlags=0x1190,AccelDisplayLo=0x11A0,AccelDisplayHi=0x11A4,AccelScheduler=0x1250;
 constexpr uint64_t LutSCI=0xA0280,Lut=0xA0290,SchedStreamers=0xCA0,SchedActiveSlot=0x198;
-constexpr uint64_t StreamerBar=0x50,BarTail=0x30,BarHead=0x34,ContextChannel=0xB8,ChannelIndex=0x20;
+// The accelerator's MMIO base (validated by the CSB12 intake: TGLCSBIO reads
+// bar from owner+0x1240). The previous streamer+0x50 guess made every ring
+// read unreadable while a real storm ran (2026-12-04 16:19, RingUnreadable).
+constexpr uint64_t AccelBar=0x1240,BarTail=0x30,BarHead=0x34,ContextChannel=0xB8,ChannelIndex=0x20;
+// Legacy engine ring bases inside the MMIO bar (RCS, BCS, VCS0/1, VECS0/1).
+constexpr uint64_t RingBase[6] {0x2000,0x22000,0x1C0000,0x1C4000,0x1C8000,0x1CC000};
 constexpr uint64_t FlagSim=0x20,FlagSCI=0x18000;
 }
 // Code anchors inside eventTimeout that tie the constants above to the
@@ -339,14 +349,16 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
   g.teardownExempt=exemptActive || exemptPending;
   if (g.teardownExempt && gap>MaxTeardownGap) g.gapOK=false;
   uint64_t bar {};
-  if (env.u64(streamer+Off::StreamerBar,bar) && bar) {
+  if (type<6 && env.u64(accel+Off::AccelBar,bar) && bar) {
+   const uint64_t ring=bar+Off::RingBase[type];
    uint32_t head {},tail {};
-   if (env.u32(bar+Off::BarHead,head) && env.u32(bar+Off::BarTail,tail)) {
+   if (env.u32(ring+Off::BarHead,head) && env.u32(ring+Off::BarTail,tail)) {
     g.ringIdle=ringIdle(head,tail);
     g.ringUnreadable=false;
    } else g.ringUnreadable=true;
   } else g.ringUnreadable=true;
  }
+ g.resetSettled=g.resetSeen && g.streamer && g.ringIdle && !g.ringUnreadable;
  const uint64_t why=reason(g);
  t.lastReason=why;
  t.armed=g.armed;
