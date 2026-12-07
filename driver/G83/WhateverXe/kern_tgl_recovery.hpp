@@ -9,6 +9,36 @@ template<typename T> inline T &field(void *p, unsigned offset) {
 	return *reinterpret_cast<T *>(static_cast<uint8_t *>(p)+offset);
 }
 
+// Restart-loop witness (2026-12-07 panic: "submitToRing: Work queue failure
+// detected"@IGHardwareRingBuffer.cpp:1762). Three successful resets within ten
+// seconds, and not yet quiet for two seconds, means the native event machine is
+// cycling the channel: the ring's queued work has already been destroyed by
+// those resets, so a further submission from any client trips the ring buffer's
+// own work-queue check and panics the machine. Lives in this header so the
+// extracted-wrapper test compiles the recording path unchanged.
+struct ResetLoop {
+	static constexpr unsigned Stamps=8;
+	static constexpr uint64_t WindowNs=10000000000ULL,QuietNs=2000000000ULL;
+	uint64_t stamps[Stamps] {};
+	uint32_t next {};
+};
+inline ResetLoop &resetLoop() { static ResetLoop state {}; return state; }
+inline void noteReset(uint64_t ns) {
+	auto &l=resetLoop();
+	l.stamps[__atomic_fetch_add(&l.next,1,__ATOMIC_RELAXED)%ResetLoop::Stamps]=ns;
+}
+inline bool resetLoopActive(uint64_t now) {
+	auto &l=resetLoop();
+	unsigned recent=0;uint64_t newest=0;
+	for (unsigned i=0;i<ResetLoop::Stamps;++i) {
+		const auto v=__atomic_load_n(&l.stamps[i],__ATOMIC_ACQUIRE);
+		if (!v || v>now) continue;
+		if (now-v<=ResetLoop::WindowNs) ++recent;
+		if (v>newest) newest=v;
+	}
+	return recent>=3 && newest && now-newest<=ResetLoop::QuietNs;
+}
+
 using SubmitStamp=void (*)(void *);
 using WaitStamp=bool (*)(void *,uint32_t *,uint32_t,uint32_t);
 struct StampOps { SubmitStamp submit; WaitStamp wait; };

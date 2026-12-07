@@ -373,6 +373,11 @@ uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryLastResetNs {};
 // Same, per affected channel stamp index (TGLOrphan::Indices entries).
 uint64_t tglRecoveryIndexResetNs[TGLOrphan::Indices] {};
+// Reset-loop guard wiring (state lives in kern_tgl_recovery.hpp so the
+// extracted-wrapper test exercises the recording path; see ResetLoop there).
+uint32_t tglSubmitDropped {}, tglSubmitGuardBlocked {};
+uint64_t tglSubmitGuardLastNs {};
+bool tglSubmitGuardOff {};
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
@@ -400,6 +405,7 @@ void XE::wrapTGLRecovery(void *channel) {
 	if (result.resetOK) {
 		uint64_t ns {};absolutetime_to_nanoseconds(after,&ns);
 		__atomic_store_n(&tglRecoveryLastResetNs,ns,__ATOMIC_RELEASE);
+		TGLRecovery::noteReset(ns);
 		if (result.affected && result.index<TGLOrphan::Indices)
 			__atomic_store_n(&tglRecoveryIndexResetNs[result.index],ns,__ATOMIC_RELEASE);
 	}
@@ -13198,6 +13204,15 @@ bool XE::installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_addres
 	}
 	if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
+		{uint64_t guard[4] {};
+		 guard[0]=__atomic_load_n(&tglSubmitDropped,__ATOMIC_ACQUIRE);
+		 uint64_t gnow {};absolutetime_to_nanoseconds(mach_absolute_time(),&gnow);
+		 guard[1]=tglSubmitGuardOff?0:(TGLRecovery::resetLoopActive(gnow)?1:0);
+		 guard[2]=__atomic_load_n(&tglSubmitGuardLastNs,__ATOMIC_ACQUIRE);
+		 guard[3]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
+		 if (auto gd=OSData::withBytes(guard,sizeof(guard))) {
+		  IORegistryEntry::getRegistryRoot()->setProperty("TGLSubmitGuardLive",gd);gd->release();
+		 }}
 	}
 	return recoveryOK;
 }
@@ -13249,6 +13264,7 @@ bool XE::installTGLOrphan(KernelPatcher &patcher, size_t index, mach_vm_address_
 		patcher.clearError();
 		tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
 		tglOrphanStormOff=checkKernelArgument("-wex-no-orphan-storm");
+		tglSubmitGuardOff=checkKernelArgument("-wex-no-submit-guard");
 		KernelPatcher::RouteRequest hook[] {
 			{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
 			{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
@@ -17243,6 +17259,19 @@ static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *serializer) {
 }
 
 void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
+ // Reset-loop guard: the native event machine has been restarting this
+ // channel every few seconds, so the ring's queued work was already destroyed
+ // by those resets. A submit from another client at that point trips
+ // IGHardwareRingBuffer's own work-queue check, which panics the whole machine
+ // (2026-12-07 17:57, IGHardwareRingBuffer.cpp:1762, host sublime_text). Drop
+ // this one submission instead: the caller's frame is lost, the machine stays
+ // up. -wex-no-submit-guard turns the drop back into native behaviour.
+ {uint64_t guardNow {};absolutetime_to_nanoseconds(mach_absolute_time(),&guardNow);
+  if (!tglSubmitGuardOff && TGLRecovery::resetLoopActive(guardNow)) {
+   __atomic_fetch_add(&tglSubmitDropped,1,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglSubmitGuardLastNs,guardNow,__ATOMIC_RELAXED);
+   return;
+  }}
  if (callbackXE->adlnDetected) {
   auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(streamer)+0x10);
   if (!adlnNativeIRQPrerequisites(owner,true))

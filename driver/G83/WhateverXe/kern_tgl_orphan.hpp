@@ -18,6 +18,10 @@ constexpr unsigned Indices=64,LogSlots=8,SettledSlots=8;
 struct Episode {
  uint64_t first,last;
  uint32_t idx,sent,done,timeouts;
+ // Consecutive timeout cycles whose only change was our own post-reset
+ // submission (see observe below). Not part of the published blob layout
+ // consumers rely on: it trails the fields they already read.
+ uint32_t resumed;
 };
 // One settled stamp (round 3, for the hardware verdict). kind: KindStorm,
 // or the port(s) whose dying owner admitted the teardown exemption. After the
@@ -143,15 +147,31 @@ inline void logEpisode(Table &t,const Episode &e,uint64_t minNs) {
  ++t.logNext;
 }
 // Records one timeout observation for idx (caller guards 0<=idx<Indices).
+constexpr uint64_t ResetCycleNs=60000000000ULL;
 inline uint32_t observe(Table &t,uint32_t idx,uint32_t sent,uint32_t done,
  uint64_t now,uint64_t minNs) {
  auto &e=t.current[idx];
- if (e.timeouts!=0 && e.sent==sent && e.done==done) {
-  ++e.timeouts;e.last=now;
-  return e.timeouts;
+ if (e.timeouts!=0) {
+  if (e.sent==sent && e.done==done) {
+   ++e.timeouts;e.last=now;
+   return e.timeouts;
+  }
+  // A successful WEX reset increments `submitted` and submits a fresh stamp.
+  // Inside a restart loop that arrives once per cycle, so a strict "same
+  // pair" test would restart the episode forever and the stuck test could
+  // never pass (2026-12-07: 83 evaluations, all Young, while the recovery
+  // records showed resetOK=1 every ~11 s). No client work completed here
+  // (`done` unchanged), the count only grew by our own post-reset
+  // submissions: the episode continues instead of restarting. A real
+  // completion still restarts it.
+  if (done==e.done && sent>e.sent && now>=e.last && now-e.last<=ResetCycleNs) {
+   if (e.resumed!=0xFFFFFFFFU) ++e.resumed;
+   ++e.timeouts;e.last=now;e.sent=sent;
+   return e.timeouts;
+  }
  }
  if (e.timeouts!=0) logEpisode(t,e,minNs);
- e.idx=idx;e.sent=sent;e.done=done;e.timeouts=1;e.first=now;e.last=now;
+ e.idx=idx;e.sent=sent;e.done=done;e.timeouts=1;e.first=now;e.last=now;e.resumed=0;
  return 1;
 }
 // Ring idle exactly as the native event machine compares it.

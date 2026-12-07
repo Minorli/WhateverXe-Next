@@ -132,17 +132,27 @@ static void episodes() {
 	assert(observe(t, 10, 3830, 3829, 6000000000ULL, MinNs) == 2);
 	assert(observe(t, 10, 3830, 3829, 12000000000ULL, MinNs) == 3);
 	assert(isLoop(t.current[10], MinNs));
-	// A different pair closes the episode and logs it.
-	assert(observe(t, 10, 3831, 3829, 18000000000ULL, MinNs) == 1);
+	// An unchanged completion with a growing submitted count is our own
+	// post-reset submission (WEX bumps it once per restart cycle): the episode
+	// continues, which is what makes the loop visible (2026-12-07 storm).
+	assert(observe(t, 10, 3831, 3829, 18000000000ULL, MinNs) == 4);
+	assert(t.logNext == 0 && t.loops == 0);
+	assert(t.current[10].sent == 3831 && t.current[10].resumed == 1);
+	// A real completion (done moves) closes the episode and logs it.
+	assert(observe(t, 10, 3832, 3830, 24000000000ULL, MinNs) == 1);
 	assert(t.logNext == 1);
-	assert(t.loops == 1); // the closed episode was a loop (3 timeouts, 11 s)
-	assert(t.log[0].idx == 10 && t.log[0].sent == 3830 && t.log[0].done == 3829);
-	assert(t.log[0].timeouts == 3);
-	// A short episode is logged but not counted as a loop.
+	assert(t.loops == 1); // the closed episode was a loop (4 timeouts, 24 s)
+	assert(t.log[0].idx == 10 && t.log[0].sent == 3831 && t.log[0].done == 3829);
+	// A submission gap longer than one reset cycle is new work, not a resume.
 	Table u {};
 	assert(observe(u, 3, 5, 5, 0, MinNs) == 1);
-	assert(observe(u, 3, 6, 5, 100, MinNs) == 1);
+	assert(observe(u, 3, 6, 5, ResetCycleNs + 1, MinNs) == 1);
 	assert(u.logNext == 1 && u.loops == 0);
+	// A lower submitted count is not a resume either.
+	Table x {};
+	assert(observe(x, 4, 9, 8, 0, MinNs) == 1);
+	assert(observe(x, 4, 7, 8, 1000000000ULL, MinNs) == 1);
+	assert(x.logNext == 1);
 	// Indices are independent.
 	Table v {};
 	assert(observe(v, 0, 1, 0, 0, MinNs) == 1);
@@ -152,14 +162,18 @@ static void episodes() {
 	// The log is a ring: more than LogSlots episodes keeps the newest ones.
 	Table w {};
 	for (unsigned i = 0; i < LogSlots + 3; ++i) {
-		observe(w, 1, 100 + i, 50, 0, MinNs);       // starts episode i
-		observe(w, 1, 100 + i + 1, 50, 10, MinNs);  // closes it
+		// `done` moves too, so this is a real completion and never a resume.
+		observe(w, 1, 100 + i, 50 + i, 0, MinNs);        // starts episode i
+		observe(w, 1, 101 + i, 51 + i, 10, MinNs);       // closes it
 	}
 	assert(w.logNext == LogSlots + 3);
 	const auto &newest = w.log[(w.logNext - 1) % LogSlots];
-	assert(newest.sent == 100 + LogSlots + 2);
+	// The logged entry keeps the pair that closed the episode (the first
+	// observation of that pair), which is the one the loop is stuck on.
+	assert(newest.sent == 100 + LogSlots + 2 && newest.done == 50 + LogSlots + 2);
+	assert(newest.timeouts == 2);   // two observations of the same stuck work
 	// isLoop requires both timeouts and elapsed time.
-	Episode e {0, 9999999999ULL, 1, 2, 1, 3};
+	Episode e {0, 9999999999ULL, 1, 2, 1, 3, 0};
 	assert(!isLoop(e, MinNs));
 	e.last = MinNs;
 	assert(isLoop(e, MinNs));

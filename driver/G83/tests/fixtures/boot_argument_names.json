@@ -154,5 +154,6 @@
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
   "-wex-no-orphan-complete": [],
-  "-wex-no-orphan-storm": []
+  "-wex-no-orphan-storm": [],
+  "-wex-no-submit-guard": []
 }
