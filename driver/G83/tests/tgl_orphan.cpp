@@ -172,6 +172,15 @@ static void episodes() {
 	// observation of that pair), which is the one the loop is stuck on.
 	assert(newest.sent == 100 + LogSlots + 2 && newest.done == 50 + LogSlots + 2);
 	assert(newest.timeouts == 2);   // two observations of the same stuck work
+	// A stale episode does not lend its elapsed time to a later one: a quiet
+	// gap longer than one reset cycle restarts the episode, so an identical
+	// pair seen hours later cannot read as "stuck" on its first repeats.
+	Table y {};
+	assert(observe(y, 7, 40, 39, 0, MinNs) == 1);
+	assert(observe(y, 7, 40, 39, 3600000000000ULL, MinNs) == 1);   // 1 h later
+	assert(y.current[7].first == 3600000000000ULL);
+	assert(!isLoop(y.current[7], MinNs));
+	assert(y.logNext == 1);                                        // old one closed
 	// isLoop requires both timeouts and elapsed time.
 	Episode e {0, 9999999999ULL, 1, 2, 1, 3, 0};
 	assert(!isLoop(e, MinNs));

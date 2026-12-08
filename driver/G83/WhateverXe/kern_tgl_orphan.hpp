@@ -148,9 +148,21 @@ inline void logEpisode(Table &t,const Episode &e,uint64_t minNs) {
 }
 // Records one timeout observation for idx (caller guards 0<=idx<Indices).
 constexpr uint64_t ResetCycleNs=60000000000ULL;
+// An episode is only contiguous while observations keep arriving. A quiet gap
+// longer than one reset cycle means the index went idle in between, so the old
+// `first` must not be reused: otherwise an identical (sent,done) pair seen hours
+// later would satisfy the elapsed-time half of isLoop on its very first repeat
+// and read as "stuck". Stale state across a long gap is the same class of defect
+// as ForbiddenItlwm #147 (queue numbers surviving a firmware restart).
+constexpr uint64_t StaleEpisodeNs=ResetCycleNs;
 inline uint32_t observe(Table &t,uint32_t idx,uint32_t sent,uint32_t done,
  uint64_t now,uint64_t minNs) {
  auto &e=t.current[idx];
+ if (e.timeouts!=0 && now>=e.last && now-e.last>StaleEpisodeNs) {
+  // Expired: close what we have and start over below.
+  logEpisode(t,e,minNs);
+  e.timeouts=0;
+ }
  if (e.timeouts!=0) {
   if (e.sent==sent && e.done==done) {
    ++e.timeouts;e.last=now;
