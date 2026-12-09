@@ -393,6 +393,7 @@ bool tglSubmitGuardOff {};
 //   [5] submissions that took longer than StuckSubmitNs to come back
 constexpr uint64_t StuckSubmitNs=5000000000ULL;
 uint32_t tglGtDeadDropped {}, tglStuckOverlap {}, tglSubmitStageMax {};
+uint32_t tglGtDeadForceWake {};
 uint32_t tglGtAckMt {}, tglGtAckGt {};
 uint32_t tglStuckSubmits {};
 uint64_t tglSubmitInFlightNs {};
@@ -13234,7 +13235,7 @@ bool XE::installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_addres
 	}
 	if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
-		{uint64_t guard[8] {};
+		{uint64_t guard[9] {};
 		 guard[0]=__atomic_load_n(&tglSubmitDropped,__ATOMIC_ACQUIRE);
 		 uint64_t gnow {};absolutetime_to_nanoseconds(mach_absolute_time(),&gnow);
 		 guard[1]=tglSubmitGuardOff?0:(TGLRecovery::resetLoopActive(gnow)?1:0);
@@ -13244,6 +13245,7 @@ bool XE::installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_addres
 		 guard[5]=(uint64_t(tglGtAckMt)<<32)|tglGtAckGt;
 		 guard[6]=tglSubmitStageMax;
 		 guard[7]=tglStuckOverlap;
+		 guard[8]=tglGtDeadForceWake;
 		 if (auto gd=OSData::withBytes(guard,sizeof(guard))) {
 		  IORegistryEntry::getRegistryRoot()->setProperty("TGLSubmitGuardLive",gd);gd->release();
 		 }}
@@ -16280,6 +16282,9 @@ void XE::wrapTGLHostSWInterrupt(void *streamer,void *source,int count) {
 // Terminal diagnostics can run on interrupt paths: no allocation, sleeping,
 // or waiting for another CPU. The first fatal report owns these bytes until
 // panic; a concurrent/reentrant report uses only the short fallback message.
+// Fatal records that were dropped because another thread already owns the
+// single persisted slot. Observation only.
+uint32_t tglFatalLogSkipped {};
 struct TGLFatalLogStorage {
  volatile uint32_t claimed {};
  struct {
@@ -16310,6 +16315,25 @@ void xelpRegularForceWakeProtected(void *owner,bool enable,unsigned domains) {
   __atomic_fetch_add(&xelpForceWakeIRQ[6],1ULL,__ATOMIC_RELAXED);
   reinterpret_cast<TGLCSBForceWake>(xelpRegularForceWakeOriginal)(owner,enable,domains);
   return;
+ }
+ // The native transaction below runs with interrupts disabled. If the GT has
+ // stopped acknowledging, that call never returns and interrupts are never
+ // re-enabled, which takes the whole machine down (2026-12-09 16:00: the
+ // watchdog panicked with WindowServer blocked on kernel_task). Probe the two
+ // acknowledge registers first -- plain resident reads, no lock, no wake -- and
+ // skip the native call when either reads all-ones. Every caller of this path
+ // (submission, hang pre-stop, CSB intake) is covered by this single check.
+ {
+  auto gtBase=tglHostBase();
+  if (gtBase) {
+   const auto ackMt=*reinterpret_cast<volatile uint32_t *>(gtBase+0xA278);
+   const auto ackGt=*reinterpret_cast<volatile uint32_t *>(gtBase+0xD84);
+   tglGtAckMt=ackMt;tglGtAckGt=ackGt;
+   if (!tglSubmitLivenessOff && (ackMt==UINT32_MAX || ackGt==UINT32_MAX)) {
+    ++tglGtDeadForceWake;
+    return;
+   }
+  }
  }
  // Protect every regular caller, including telemetry interrupted by IRQ submit.
  // Preserve native counted client1 and restore the caller's prior interrupt state.
@@ -17191,7 +17215,15 @@ void XE::wrapTGLHostCSB(void *streamer,uint32_t *entry,uint32_t *index) {
 // Both routes run only AFTER the native validator has rejected list state.
 // Preserve failure, enriching the persisted panic rather than suppressing it.
 static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *failedStreamer) {
- if(!tglFatalLogStorage.claim())PANIC("igfx","concurrent CSB fatal: %s entry=%x:%x",reason,entry?entry[1]:0,entry?entry[0]:0);
+ // The claim only decides who may WRITE the persisted fatal record. Losing it
+ // must not be fatal in itself: the native validator already rejected this
+ // list, and PANIC here turned a second, concurrent rejection into a machine
+ // panic that the donor would not have taken. Skip the record and let the
+ // caller continue down the native failure path.
+ if(!tglFatalLogStorage.claim()) {
+  __atomic_fetch_add(&tglFatalLogSkipped,1,__ATOMIC_RELAXED);
+  return;
+ }
  uint64_t before=0,writes=0,immediate=0,finalBad=0;
  for (uint32_t i=0;i<tglHost.maps && i<arrsize(tglHost.map);++i) {
   const auto &r=tglHost.map[i];if (!__atomic_load_n(&r.ready,__ATOMIC_ACQUIRE)) continue;
@@ -17895,7 +17927,13 @@ void XE::wrapTGLGuCHeaderPanic(void *guc) {
 		FunctionCast(wrapTGLGuCHeaderPanic, callbackXE->orgTGLGuCHeaderPanic)(guc);
 		return;
 	}
-	if(!tglFatalLogStorage.claim())PANIC("igfx","concurrent GuC CSS-header fatal");
+	if(!tglFatalLogStorage.claim()) {
+		// Same reasoning as tglHostCSBFatal: a lost log slot is not a reason to
+		// panic. Continue to the native handler below.
+		__atomic_fetch_add(&tglFatalLogSkipped,1,__ATOMIC_RELAXED);
+		FunctionCast(wrapTGLGuCHeaderPanic, callbackXE->orgTGLGuCHeaderPanic)(guc);
+		return;
+	}
 	auto base = *reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(o.accelerator) + 0x1240);
 	auto &detail=tglFatalLogStorage.bytes.guc.detail; size_t used = 0;
 	for (uint32_t i=0; i<arrsize(o.dma) && used < sizeof(detail); ++i) {
