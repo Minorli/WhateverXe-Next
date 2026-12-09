@@ -378,6 +378,36 @@ uint64_t tglRecoveryIndexResetNs[TGLOrphan::Indices] {};
 uint32_t tglSubmitDropped {}, tglSubmitGuardBlocked {};
 uint64_t tglSubmitGuardLastNs {};
 bool tglSubmitGuardOff {};
+// GT liveness / submit-stage witness (2026-12-09 16:00 panic: WindowServer's
+// main thread sat in IOAccelerator, blocked on a kernel_task thread, for 120 s
+// with no GPU reset at all -- rec=00 for the whole freeze). The native
+// SafeForceWake holds a non-IRQ-safe spinlock across its refcount and the
+// multithreaded register/ACK transaction (see kern_xelp_forcewake_irq.hpp), so
+// a GT that stops acknowledging turns that lock into a permanent stall and
+// every later submit queues behind it.
+//   [0] submissions that entered with the GT already dead and were dropped
+//   [1] last observed FORCEWAKE_MT_ACK (0xA278)
+//   [2] last observed FORCEWAKE_ACK_GT (0xD84)
+//   [3] submissions that entered while another one was stuck (stage replay)
+//   [4] highest submit stage reached this boot (0=entry,1=woken,2=handed off)
+//   [5] submissions that took longer than StuckSubmitNs to come back
+constexpr uint64_t StuckSubmitNs=5000000000ULL;
+uint32_t tglGtDeadDropped {}, tglStuckOverlap {}, tglSubmitStageMax {};
+uint32_t tglGtAckMt {}, tglGtAckGt {};
+uint32_t tglStuckSubmits {};
+uint64_t tglSubmitInFlightNs {};
+uint32_t tglSubmitInFlightStage {};
+bool tglSubmitLivenessOff {};
+// Reads the two forcewake acknowledge registers. Both are resident MMIO reads
+// on the already-qualified BAR: no forcewake, no lock, no write.
+volatile uint8_t *tglHostBase();
+inline bool tglGtAlive(uint32_t &mt,uint32_t &gt) {
+ auto base=tglHostBase();
+ if (!base) return true;               // no BAR: leave native behaviour alone
+ mt=*reinterpret_cast<volatile uint32_t *>(base+0xA278);
+ gt=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
+ return mt!=UINT32_MAX && gt!=UINT32_MAX;
+}
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
@@ -13204,12 +13234,16 @@ bool XE::installTGLRecovery(KernelPatcher &patcher, size_t index, mach_vm_addres
 	}
 	if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
-		{uint64_t guard[4] {};
+		{uint64_t guard[8] {};
 		 guard[0]=__atomic_load_n(&tglSubmitDropped,__ATOMIC_ACQUIRE);
 		 uint64_t gnow {};absolutetime_to_nanoseconds(mach_absolute_time(),&gnow);
 		 guard[1]=tglSubmitGuardOff?0:(TGLRecovery::resetLoopActive(gnow)?1:0);
 		 guard[2]=__atomic_load_n(&tglSubmitGuardLastNs,__ATOMIC_ACQUIRE);
 		 guard[3]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
+		 guard[4]=tglGtDeadDropped;
+		 guard[5]=(uint64_t(tglGtAckMt)<<32)|tglGtAckGt;
+		 guard[6]=tglSubmitStageMax;
+		 guard[7]=tglStuckOverlap;
 		 if (auto gd=OSData::withBytes(guard,sizeof(guard))) {
 		  IORegistryEntry::getRegistryRoot()->setProperty("TGLSubmitGuardLive",gd);gd->release();
 		 }}
@@ -13265,6 +13299,7 @@ bool XE::installTGLOrphan(KernelPatcher &patcher, size_t index, mach_vm_address_
 		tglOrphanKillSwitch=checkKernelArgument("-wex-no-orphan-complete");
 		tglOrphanStormOff=checkKernelArgument("-wex-no-orphan-storm");
 		tglSubmitGuardOff=checkKernelArgument("-wex-no-submit-guard");
+		tglSubmitLivenessOff=checkKernelArgument("-wex-no-gt-liveness");
 		KernelPatcher::RouteRequest hook[] {
 			{orphanTimeout,wrapTGLOrphanTimeout,orgTGLOrphanTimeout},
 			{finish,wrapTGLOrphanFinish,orgTGLOrphanFinish}};
@@ -17305,12 +17340,40 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
  if (tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner)
   n=__sync_fetch_and_add(&tglHost.submits,1);
  if (renderWakeOwner) {
+  // Refuse to enter the native forcewake transaction when the GT has already
+  // stopped acknowledging: that call holds a spinlock across the register/ACK
+  // handshake and never returns if the ACK does not, which stalls every later
+  // submit and starves WindowServer's watchdog checkin (2026-12-09 16:00).
+  // Dropping this submit loses one frame; entering the lock loses the machine.
+  uint32_t gtMt=UINT32_MAX,gtGt=UINT32_MAX;
+  const bool gtAlive=tglGtAlive(gtMt,gtGt);
+  tglGtAckMt=gtMt;tglGtAckGt=gtGt;
+  if (!tglSubmitLivenessOff && !gtAlive) {
+   ++tglGtDeadDropped;
+   tglSubmitGuardLastNs=static_cast<uint64_t>(mach_absolute_time());
+   return;
+  }
+  // If an earlier submission is still inside the handshake past any plausible
+  // latency, this one would queue behind the same lock: count it instead of
+  // stacking an unbounded number of blocked threads on it.
+  uint64_t nowEntry {};absolutetime_to_nanoseconds(mach_absolute_time(),&nowEntry);
+  const uint64_t prevInFlight=__atomic_load_n(&tglSubmitInFlightNs,__ATOMIC_ACQUIRE);
+  if (prevInFlight && nowEntry>prevInFlight && nowEntry-prevInFlight>StuckSubmitNs) {
+   ++tglStuckOverlap;
+   ++tglStuckSubmits;
+   __atomic_store_n(&tglSubmitInFlightNs,0ULL,__ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&tglSubmitInFlightNs,nowEntry,__ATOMIC_RELEASE);
+  __atomic_store_n(&tglSubmitInFlightStage,1U,__ATOMIC_RELEASE);
+  if (tglSubmitStageMax<1) tglSubmitStageMax=1;
   if (n<arrsize(tglHost.submit)) {
    auto q=tglHost.submit[n].q;q[47]=97;
    q[48]=*reinterpret_cast<volatile uint32_t *>(renderWakeOwner+0x1290);
    q[49]=q[50]=q[114]=UINT64_MAX;
   }
   tglCSBForceWake[0](renderWakeOwner,true,1);
+  __atomic_store_n(&tglSubmitInFlightStage,2U,__ATOMIC_RELEASE);
+  if (tglSubmitStageMax<2) tglSubmitStageMax=2;
   if(tglGSYNCObserveReady && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
    if(auto base=tglHostBase()) {
     const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
@@ -17469,6 +17532,10 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
+ if (__atomic_load_n(&tglSubmitInFlightStage,__ATOMIC_ACQUIRE)>=1) {
+  __atomic_store_n(&tglSubmitInFlightStage,0U,__ATOMIC_RELEASE);
+  __atomic_store_n(&tglSubmitInFlightNs,0ULL,__ATOMIC_RELEASE);
+ }
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
  if(executionSlot!=UINT32_MAX) {
