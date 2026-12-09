@@ -16773,7 +16773,15 @@ void tglCaptureHangDetail(const TGLHangPending::Capture &pending,const uint8_t *
  // Keep this experiment on the admitted Tahoe kernel family. No additional
  // MMIO, native virtual calls, mappings, cache operations or success-path work.
  if(!tglHangDetailKernel())return;
- uint64_t status[4] {1,sizeof(TGLHangDetail::Capture),1,0};
+ // status[3] carried the capture result. The reset-restore pass counters are
+ // appended so one capture answers the #199 chain (frame 25 of #199: a reset
+ // whose register restore never took, then a framebuffer power-down deadlock):
+ //   status[3] = capture result
+ //   status[4] = reset-restore passes, status[5] = verified writes,
+ //   status[6] = failed writes,     status[7] = declined passes
+ // Read-only: plain counter loads from this driver's own state, no MMIO, no
+ // new hook, no native virtual call.
+ uint64_t status[8] {1,sizeof(TGLHangDetail::Capture),1,0};
  auto root=IORegistryEntry::getRegistryRoot();
  auto c=static_cast<TGLHangDetail::Capture *>(IOMalloc(sizeof(TGLHangDetail::Capture)));
  if(c) {
@@ -16833,6 +16841,10 @@ void tglCaptureHangDetail(const TGLHangPending::Capture &pending,const uint8_t *
   if(!root->setProperty("TGLHangDetail0",c,sizeof(*c)))status[2]=3;
   IOFree(c,sizeof(*c));
  }
+ status[4]=__atomic_load_n(tglResetRestoreCounters+1,__ATOMIC_RELAXED);
+ status[5]=__atomic_load_n(tglResetRestoreCounters+3,__ATOMIC_RELAXED);
+ status[6]=__atomic_load_n(tglResetRestoreCounters+4,__ATOMIC_RELAXED);
+ status[7]=__atomic_load_n(tglResetRestoreCounters+5,__ATOMIC_RELAXED);
  root->setProperty("TGLHangDetailStatus",status,sizeof(status));
 }
 }
