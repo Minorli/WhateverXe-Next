@@ -521,7 +521,14 @@ void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	// timeout itself found no channel to run this stamp, which is the same
 	// evidence a reset gives. 2026-12-18 10:05: 0 resets, 131 s stuck, the
 	// rule was one link short of settling, watchdog panic followed.
-	if (!result && decision.reason==TGLOrphan::NoReset)
+	// Count a native NULL whenever every hardware guard passed except Young
+	// and/or NoReset: the event machine found no channel for this stamp. The
+	// stuck (3 timeouts + 10 s) condition can no longer gate the counting,
+	// because a storm spanning many stamp indices needs each one settled within
+	// one or two cycles — the 15:38 storm on 2026-12-18 had 14 indices in
+	// rotation and the old 2.5-minute path lost to the WindowServer watchdog.
+	const uint64_t allowed=TGLOrphan::Young|TGLOrphan::NoReset;
+	if (!result && (decision.reason & ~allowed)==0)
 		TGLOrphan::noteNativeNull(tglOrphanTable,static_cast<uint32_t>(idx),env.now());
 	return result;
 }

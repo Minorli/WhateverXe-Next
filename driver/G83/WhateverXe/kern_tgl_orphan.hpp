@@ -234,7 +234,7 @@ struct Guards {
 inline uint64_t reason(const Guards &g) {
  uint64_t r=0;
  if (!g.armed) r|=ArmedOff;
- if (!g.stuck) r|=Young;
+ if (!g.stuck && !g.noChannel) r|=Young;
  if (!g.gapOK) r|=Gap;
  if (g.display) r|=Display;
  if (g.sim) r|=Sim;

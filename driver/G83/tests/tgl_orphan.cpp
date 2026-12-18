@@ -355,6 +355,21 @@ static void production() {
 		d = w.at(18);
 		assert(d.complete && d.reason == 0 && w.t.completions == 1);
 	}
+	{ // Two native NULLs settle even while the episode is still Young (two
+	  // timeouts, far below the 3-timeout loop threshold): a storm over many
+	  // indices cannot wait for three timeouts per index (2026-12-18 15:38:
+	  // 14 indices in rotation; the 2.5-minute path lost to the watchdog).
+		World w; w.c.lastResetNs = 0; w.m.clock = 0;
+		w.at(0); noteNativeNull(w.t, w.idx, 1 * S); noteNativeNull(w.t, w.idx, 2 * S);
+		auto d = w.at(6);
+		assert(d.complete && d.reason == 0 && w.t.completions == 1);
+	}
+	{ // One native NULL still leaves the episode Young and blocked.
+		World w; w.c.lastResetNs = 0; w.m.clock = 0;
+		w.at(0); noteNativeNull(w.t, w.idx, 1 * S);
+		auto d = w.at(6);
+		assert(!d.complete && (d.reason & Young) && w.untouched());
+	}
 	{ // A new stuck pair resets the native-NULL evidence of the old episode.
 		World w; w.c.lastResetNs = 0; w.m.clock = 0;
 		w.at(0); w.at(6);
