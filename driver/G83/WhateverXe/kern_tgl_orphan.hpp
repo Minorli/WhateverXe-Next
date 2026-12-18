@@ -49,6 +49,13 @@ struct Table {
  // decoders. completions = stormCompletions + teardownCompletions.
  uint64_t stormCompletions,teardownCompletions,regressions,samples,settledNext;
  Settled settled[SettledSlots];
+ // Appended after the round-3 fields so every earlier offset stays valid:
+ // times the native timeout returned NULL for the current episode (IOAF logs
+ // GPURestartSkipped "no channel associated with stamp_idx 1/12/15 ...").
+ // A native "no channel" is the same evidence a reset gives: no channel will
+ // run this stamp. Two of them plus every other guard admit settlement
+ // without a reset (2026-12-18 10:05: 0 resets, 131 s stuck, watchdog panic).
+ uint32_t nativeNulls[Indices];
 };
 // Reason bits for the last decision (0 = completed). UnusableIdx: an
 // event-machine hop (accel, stamps, submitted, slot) was unreadable. Before
@@ -184,7 +191,24 @@ inline uint32_t observe(Table &t,uint32_t idx,uint32_t sent,uint32_t done,
  }
  if (e.timeouts!=0) logEpisode(t,e,minNs);
  e.idx=idx;e.sent=sent;e.done=done;e.timeouts=1;e.first=now;e.last=now;e.resumed=0;
+ // The trailing per-index array (not part of the published Episode layout):
+ // a new episode starts with no native-NULL evidence.
+ if (idx<Indices) __atomic_store_n(&t.nativeNulls[idx],0U,__ATOMIC_RELAXED);
  return 1;
+}
+// Called after the native eventTimeout ran and returned NULL while the same
+// stuck episode is current: IOAF will log GPURestartSkipped ("no channel
+// associated with stamp_idx N") and retry later. Counted only inside the live
+// episode so a later, different submission starts clean (observe resets it).
+inline bool sameEpisode(const Episode &e,uint32_t sent,uint32_t done) {
+ return e.timeouts!=0 && e.sent==sent && e.done==done;
+}
+inline void noteNativeNull(Table &t,uint32_t idx,uint64_t now) {
+ if (idx>=Indices) return;
+ const auto &e=t.current[idx];
+ if (e.timeouts==0) return;
+ if (!(now>=e.last && now-e.last<=StaleEpisodeNs)) return;
+ __atomic_fetch_add(&t.nativeNulls[idx],1U,__ATOMIC_RELAXED);
 }
 // Ring idle exactly as the native event machine compares it.
 inline bool ringIdle(uint32_t head,uint32_t tail) {
@@ -201,6 +225,10 @@ struct Guards {
  // bookkeeping may be settled even though the client is alive. The 60 s
  // post-write sampling (regressions) is the safety net for this branch.
  bool resetSettled {};
+ // The native timeout returned NULL for this episode at least twice while the
+ // work stayed stuck (GPURestartSkipped "no channel associated"): no reset
+ // happened, but no channel exists to run the stamp either.
+ bool noChannel {};
  bool stormOff {};
 };
 inline uint64_t reason(const Guards &g) {
@@ -213,7 +241,7 @@ inline uint64_t reason(const Guards &g) {
  if (!g.streamer) r|=NoStreamer;
  if (g.owner && !g.resetSettled) r|=Owner;
  if (g.ownerUnknown) r|=OwnerUnknown;
- if (!g.resetSeen && !g.teardownExempt) r|=NoReset;
+ if (!g.resetSeen && !g.teardownExempt && !g.noChannel) r|=NoReset;
  if (g.stormOff && !g.teardownExempt) r|=StormOff;
  if (g.ringUnreadable) r|=RingUnreadable;
  else if (!g.ringIdle) r|=RingBusy;
@@ -333,6 +361,9 @@ template<class Env> Decision evaluate(Env &env,Table &t,const Marks &marks,const
  g.armed=!c.killSwitch && c.accelBase;
  g.stormOff=c.stormOff;
  g.stuck=isLoop(t.current[idx],MinStuckNs);
+ // nativeNulls>=2 lives in the current episode only; combined with the rest
+ // of the guards below it substitutes for the reset linkage.
+ g.noChannel=__atomic_load_n(&t.nativeNulls[idx],__ATOMIC_RELAXED)>=2;
  const int32_t gap=static_cast<int32_t>(sent-done);
  g.gapOK=gap>=1;
  // Same bypasses as the native timeout: display range and simulation.

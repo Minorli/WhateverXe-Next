@@ -40,6 +40,7 @@ struct IOMemoryMap:OSObject {uintptr_t address{};uint64_t bytes{};
     uintptr_t getVirtualAddress(){return address;} uint64_t getLength(){return bytes;}};
 using IOByteCount=uint64_t;
 using IOReturn=int32_t;
+constexpr unsigned kIOMapWriteCombineCache=0x400;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnUnsupported=-1,kIOReturnBadArgument=-2,
     kIOReturnNoMemory=-3,kIOReturnNoResources=-4;
 static unsigned page_size=4096;

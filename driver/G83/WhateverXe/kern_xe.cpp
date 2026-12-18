@@ -508,12 +508,22 @@ void *XE::wrapTGLOrphanTimeout(void *machine,int idx) {
 	TGLOrphanKernel env;
 	const TGLOrphan::Config config {tglOrphanAccelBase,tglOrphanKillSwitch,tglOrphanActiveContexts,
 		__atomic_load_n(&tglRecoveryLastResetNs,__ATOMIC_ACQUIRE),tglRecoveryIndexResetNs,tglOrphanStormOff};
-	if (TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
-		reinterpret_cast<uint64_t>(machine),idx).complete)
+	const auto decision=TGLOrphan::evaluateExclusive(env,tglOrphanGate,tglOrphanTable,tglOrphanMarks,config,
+		reinterpret_cast<uint64_t>(machine),idx);
+	if (decision.complete)
 		return nullptr;
+	void *result=nullptr;
 	if (callbackXE && callbackXE->orgTGLOrphanTimeout)
-		return FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
-	return nullptr;
+		result=FunctionCast(wrapTGLOrphanTimeout,callbackXE->orgTGLOrphanTimeout)(machine,idx);
+	// A NULL here is the native "no channel" answer (IOAF logs GPURestartSkipped
+	// "no channel associated with stamp_idx"). Count it only when every other
+	// guard already passed (decision reason is exactly NoReset): the native
+	// timeout itself found no channel to run this stamp, which is the same
+	// evidence a reset gives. 2026-12-18 10:05: 0 resets, 131 s stuck, the
+	// rule was one link short of settling, watchdog panic followed.
+	if (!result && decision.reason==TGLOrphan::NoReset)
+		TGLOrphan::noteNativeNull(tglOrphanTable,static_cast<uint32_t>(idx),env.now());
+	return result;
 }
 
 // Marks threads that are inside a client-teardown finishEvent. The return

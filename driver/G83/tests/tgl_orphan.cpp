@@ -344,6 +344,36 @@ static void production() {
 		w.m.active = nullptr;
 		assert(w.storm().complete);
 	}
+	{ // Native returned NULL twice for this stuck episode (GPURestartSkipped
+	  // "no channel associated"): settle without a reset (2026-12-18 10:05).
+		World w; w.c.lastResetNs = 0; w.m.clock = 0;
+		w.at(0); w.at(6);
+		noteNativeNull(w.t, w.idx, 7 * S);
+		auto d = w.at(12);
+		assert(!d.complete && (d.reason & NoReset) && w.untouched());   // one is not enough
+		noteNativeNull(w.t, w.idx, 13 * S);
+		d = w.at(18);
+		assert(d.complete && d.reason == 0 && w.t.completions == 1);
+	}
+	{ // A new stuck pair resets the native-NULL evidence of the old episode.
+		World w; w.c.lastResetNs = 0; w.m.clock = 0;
+		w.at(0); w.at(6);
+		noteNativeNull(w.t, w.idx, 7 * S);
+		noteNativeNull(w.t, w.idx, 8 * S);
+		w.m.put<uint32_t>(w.slot, 98);          // new completion value: new episode
+		w.at(12);
+		auto d = w.at(18);
+		assert(!d.complete && (d.reason & Young) && w.untouched());
+	}
+	{ // native-NULL evidence still needs an idle ring / known owner.
+		World w; w.c.lastResetNs = 0; w.m.clock = 0;
+		w.at(0); w.at(6);
+		noteNativeNull(w.t, w.idx, 7 * S);
+		noteNativeNull(w.t, w.idx, 8 * S);
+		w.m.put<uint32_t>(w.bar + Off::RingBase[0] + 0x34, 0x1000);
+		auto d = w.at(12);
+		assert(!d.complete && (d.reason & RingBusy) && w.untouched());
+	}
 	// The documented premise "the reset destroyed the work" (§6) needs a reset:
 	// a stamp that is merely waiting (dependency, parked queue, display off)
 	// with no reset in its episode must not be settled.
